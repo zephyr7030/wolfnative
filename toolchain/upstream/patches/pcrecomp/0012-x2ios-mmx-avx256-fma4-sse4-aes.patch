@@ -1,0 +1,2177 @@
+diff --git a/runtime/recomp64_cpu/cpu64.h b/runtime/recomp64_cpu/cpu64.h
+index 91aab2d..52fed06 100644
+--- a/runtime/recomp64_cpu/cpu64.h
++++ b/runtime/recomp64_cpu/cpu64.h
+@@ -59,6 +59,15 @@ typedef struct {
+     /* Flags as discrete 0/1 bytes, as in the 32-bit runtime. */
+     uint64_t cf, zf, sf, of, pf, af;
+     XMM      xmm[16];
++    /* x2ios: upper 128 bits of ymm0-15.  Legacy SSE writes leave this
++     * untouched (that is the architectural rule: without VEX the upper half
++     * survives); every VEX.128 destination store clears it. */
++    XMM      xmm_hi[16];
++    /* x2ios: MMX registers.  Real hardware aliases mm0-7 with x87 st(0-7),
++     * which this runtime does not model at all; Unity's own CRT uses MMX for
++     * strlen/memcmp, so the registers are carried separately and no code in
++     * this image mixes the two files. */
++    uint64_t mm[8];
+     uint32_t mxcsr;
+ } CPU;
+ 
+@@ -107,6 +116,11 @@ static inline void wr64(uint64_t a, uint64_t v) { *(uint64_t *)(uintptr_t)a = v;
+  * preserve unaligned addressing without claiming 128-bit atomicity. */
+ static inline void rd128(uint64_t a, XMM *d) { d->u64[0] = rd64(a); d->u64[1] = rd64(a + 8); }
+ static inline void wr128(uint64_t a, const XMM *s) { wr64(a, s->u64[0]); wr64(a + 8, s->u64[1]); }
++static inline void rd256(uint64_t a, XMM *lo, XMM *hi) { rd128(a, lo); rd128(a + 16, hi); }
++static inline void wr256(uint64_t a, const XMM *lo, const XMM *hi)
++{
++    wr128(a, lo); wr128(a + 16, hi);
++}
+ 
+ /* ---- gs: the TEB ----
+  * The only segment in long mode with a base that addresses anything. Thread
+@@ -677,6 +691,400 @@ static inline uint32_t sse_movmskpd(const XMM *x) {
+     return (uint32_t)((x->u64[0] >> 63) & 1) | (uint32_t)(((x->u64[1] >> 63) & 1) << 1);
+ }
+ 
++
++/* ROUNDSS/ROUNDSD/ROUNDPS/ROUNDPD rounding mode.
++ *
++ * imm8[1:0]: 0 nearest (ties to even), 1 down, 2 up, 3 truncate.
++ * imm8[3] says "use MXCSR's RC instead"; the lifter passes the MXCSR RC bits
++ * in that case, so the mode argument is already the effective one here.
++ * imm8[2] only suppresses the precision exception, which this runtime does
++ * not raise. */
++static inline double x2_round(double v, unsigned mode)
++{
++    switch (mode & 3) {
++    case 0: return nearbyint(v);
++    case 1: return floor(v);
++    case 2: return ceil(v);
++    default: return trunc(v);
++    }
++}
++
++/* ---- x2ios: SSE4.1 / SSE4.2 / AES-NI ---------------------------------- *
++ *
++ * Unity's own CRT and its SIMD scan loops use these, so they are on the very
++ * early startup path.  Each one is written as a helper here rather than in the
++ * generated code because the unrolled form would be enormous (PCMPISTRI and
++ * AESENC are loops over sixteen bytes).
++ */
++
++/* PMOVMSKB: the sign bit of each of the sixteen bytes, in encoding order. */
++static inline uint32_t sse_pmovmskb(const XMM *x)
++{
++    uint32_t m = 0;
++    int i;
++    for (i = 0; i < 16; i++) m |= (uint32_t)(x->u8[i] >> 7) << i;
++    return m;
++}
++
++/* MPSADBW xmm1, xmm2/m128, imm8.
++ *
++ * The operand selection is measured, not recalled (build/_simd_truth.c):
++ * imm8[2] picks A's base offset (0 or 4), imm8[1:0]*4 picks B's base offset,
++ * imm8[7:3] are ignored, and result word w is the 4-byte SAD of A starting at
++ * a_off + w against B starting at b_off. */
++static inline void x2_mpsadbw(XMM *d, const XMM *a, const XMM *b, unsigned imm)
++{
++    unsigned a_off = (imm & 4) ? 4 : 0, b_off = (imm & 3) * 4;
++    int w, k;
++    for (w = 0; w < 8; w++) {
++        unsigned s = 0;
++        for (k = 0; k < 4; k++) {
++            int t = (int)a->u8[a_off + w + k] - (int)b->u8[b_off + k];
++            s += (unsigned)(t < 0 ? -t : t);
++        }
++        d->u16[w] = (uint16_t)s;
++    }
++}
++
++/* AES round primitives.  Byte order is the AES-NI convention, byte 4*col+row,
++ * so ShiftRows moves row r by r columns and MixColumns works on 4-byte
++ * columns. */
++static const uint8_t x2_aes_sbox[256] = {
++    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5,
++    0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
++    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0,
++    0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
++    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC,
++    0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
++    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A,
++    0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
++    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0,
++    0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
++    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B,
++    0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
++    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85,
++    0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
++    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5,
++    0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
++    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17,
++    0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
++    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88,
++    0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
++    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C,
++    0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
++    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9,
++    0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
++    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6,
++    0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
++    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E,
++    0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
++    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94,
++    0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
++    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68,
++    0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
++};
++
++static inline uint8_t x2_aes_xtime(uint8_t v)
++{
++    return (uint8_t)((uint8_t)(v << 1) ^ (uint8_t)((v >> 7) * 0x1B));
++}
++
++/* SubBytes followed by ShiftRows. */
++static inline void x2_aes_sub_shift(XMM *s)
++{
++    XMM t = *s;
++    int r, c;
++    for (int i = 0; i < 16; i++) t.u8[i] = x2_aes_sbox[s->u8[i]];
++    for (r = 0; r < 4; r++)
++        for (c = 0; c < 4; c++)
++            s->u8[4 * c + r] = t.u8[4 * ((c + r) & 3) + r];
++}
++
++static inline void x2_aes_mix(XMM *s)
++{
++    int c;
++    for (c = 0; c < 4; c++) {
++        uint8_t a0 = s->u8[4 * c], a1 = s->u8[4 * c + 1];
++        uint8_t a2 = s->u8[4 * c + 2], a3 = s->u8[4 * c + 3];
++        uint8_t t = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
++        s->u8[4 * c]     = (uint8_t)(a0 ^ t ^ x2_aes_xtime((uint8_t)(a0 ^ a1)));
++        s->u8[4 * c + 1] = (uint8_t)(a1 ^ t ^ x2_aes_xtime((uint8_t)(a1 ^ a2)));
++        s->u8[4 * c + 2] = (uint8_t)(a2 ^ t ^ x2_aes_xtime((uint8_t)(a2 ^ a3)));
++        s->u8[4 * c + 3] = (uint8_t)(a3 ^ t ^ x2_aes_xtime((uint8_t)(a3 ^ a0)));
++    }
++}
++
++static inline void x2_aesenc(XMM *d, const XMM *a, const XMM *rk)
++{
++    XMM s = *a;
++    int i;
++    x2_aes_sub_shift(&s);
++    x2_aes_mix(&s);
++    for (i = 0; i < 16; i++) d->u8[i] = (uint8_t)(s.u8[i] ^ rk->u8[i]);
++}
++
++static inline void x2_aesenclast(XMM *d, const XMM *a, const XMM *rk)
++{
++    XMM s = *a;
++    int i;
++    x2_aes_sub_shift(&s);
++    for (i = 0; i < 16; i++) d->u8[i] = (uint8_t)(s.u8[i] ^ rk->u8[i]);
++}
++
++/* SubWord on one dword, in AES-NI byte order (the word's top byte is the
++ * first byte of the AES column). */
++static inline uint32_t x2_aes_subword(uint32_t w)
++{
++    return (uint32_t)x2_aes_sbox[w & 0xFF]
++         | ((uint32_t)x2_aes_sbox[(w >> 8) & 0xFF] << 8)
++         | ((uint32_t)x2_aes_sbox[(w >> 16) & 0xFF] << 16)
++         | ((uint32_t)x2_aes_sbox[(w >> 24) & 0xFF] << 24);
++}
++
++static inline void x2_aeskeygenassist(XMM *d, const XMM *a, unsigned imm)
++{
++    /* Measured: the SubWord inputs are the odd dwords, and RotWord in this
++     * byte order is a shift left by 8 with RCON landing in the low byte. */
++    uint32_t w0 = x2_aes_subword(a->u32[1]);
++    uint32_t w1 = x2_aes_subword(a->u32[3]);
++    uint32_t rc = imm & 0xFF;
++    d->u32[0] = w0;
++    d->u32[1] = ((w0 >> 8) | (w0 << 24)) ^ rc;
++    d->u32[2] = w1;
++    d->u32[3] = ((w1 >> 8) | (w1 << 24)) ^ rc;
++}
++
++/* AES decryption round and carry-less multiply.
++ *
++ * AESDEC/AESDECLAST/AESIMC are the inverse of the round above: InvSubBytes,
++ * InvShiftRows (row r moves right by r), InvMixColumns (the 9/11/13/14
++ * matrix).  UnityPlayer contains both directions, so assets are decrypted on
++ * this path and it has to be exact. */
++static const uint8_t x2_aes_inv_sbox[256] = {
++    0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38,
++    0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB,
++    0x7C, 0xE3, 0x39, 0x82, 0x9B, 0x2F, 0xFF, 0x87,
++    0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB,
++    0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2, 0x23, 0x3D,
++    0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E,
++    0x08, 0x2E, 0xA1, 0x66, 0x28, 0xD9, 0x24, 0xB2,
++    0x76, 0x5B, 0xA2, 0x49, 0x6D, 0x8B, 0xD1, 0x25,
++    0x72, 0xF8, 0xF6, 0x64, 0x86, 0x68, 0x98, 0x16,
++    0xD4, 0xA4, 0x5C, 0xCC, 0x5D, 0x65, 0xB6, 0x92,
++    0x6C, 0x70, 0x48, 0x50, 0xFD, 0xED, 0xB9, 0xDA,
++    0x5E, 0x15, 0x46, 0x57, 0xA7, 0x8D, 0x9D, 0x84,
++    0x90, 0xD8, 0xAB, 0x00, 0x8C, 0xBC, 0xD3, 0x0A,
++    0xF7, 0xE4, 0x58, 0x05, 0xB8, 0xB3, 0x45, 0x06,
++    0xD0, 0x2C, 0x1E, 0x8F, 0xCA, 0x3F, 0x0F, 0x02,
++    0xC1, 0xAF, 0xBD, 0x03, 0x01, 0x13, 0x8A, 0x6B,
++    0x3A, 0x91, 0x11, 0x41, 0x4F, 0x67, 0xDC, 0xEA,
++    0x97, 0xF2, 0xCF, 0xCE, 0xF0, 0xB4, 0xE6, 0x73,
++    0x96, 0xAC, 0x74, 0x22, 0xE7, 0xAD, 0x35, 0x85,
++    0xE2, 0xF9, 0x37, 0xE8, 0x1C, 0x75, 0xDF, 0x6E,
++    0x47, 0xF1, 0x1A, 0x71, 0x1D, 0x29, 0xC5, 0x89,
++    0x6F, 0xB7, 0x62, 0x0E, 0xAA, 0x18, 0xBE, 0x1B,
++    0xFC, 0x56, 0x3E, 0x4B, 0xC6, 0xD2, 0x79, 0x20,
++    0x9A, 0xDB, 0xC0, 0xFE, 0x78, 0xCD, 0x5A, 0xF4,
++    0x1F, 0xDD, 0xA8, 0x33, 0x88, 0x07, 0xC7, 0x31,
++    0xB1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xEC, 0x5F,
++    0x60, 0x51, 0x7F, 0xA9, 0x19, 0xB5, 0x4A, 0x0D,
++    0x2D, 0xE5, 0x7A, 0x9F, 0x93, 0xC9, 0x9C, 0xEF,
++    0xA0, 0xE0, 0x3B, 0x4D, 0xAE, 0x2A, 0xF5, 0xB0,
++    0xC8, 0xEB, 0xBB, 0x3C, 0x83, 0x53, 0x99, 0x61,
++    0x17, 0x2B, 0x04, 0x7E, 0xBA, 0x77, 0xD6, 0x26,
++    0xE1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0C, 0x7D,
++};
++
++static inline uint8_t x2_aes_mul(uint8_t a, uint8_t b)
++{
++    uint8_t r = 0;
++    while (b) {
++        if (b & 1) r ^= a;
++        a = x2_aes_xtime(a);
++        b >>= 1;
++    }
++    return r;
++}
++
++static inline void x2_aes_inv_sub_shift(XMM *s)
++{
++    XMM t = *s;
++    int r, c;
++    for (int i = 0; i < 16; i++) t.u8[i] = x2_aes_inv_sbox[s->u8[i]];
++    for (r = 0; r < 4; r++)
++        for (c = 0; c < 4; c++)
++            s->u8[4 * c + r] = t.u8[4 * ((c - r) & 3) + r];
++}
++
++static inline void x2_aes_inv_mix(XMM *s)
++{
++    int c;
++    for (c = 0; c < 4; c++) {
++        uint8_t a0 = s->u8[4 * c], a1 = s->u8[4 * c + 1];
++        uint8_t a2 = s->u8[4 * c + 2], a3 = s->u8[4 * c + 3];
++        s->u8[4 * c]     = (uint8_t)(x2_aes_mul(a0, 14) ^ x2_aes_mul(a1, 11)
++                                     ^ x2_aes_mul(a2, 13) ^ x2_aes_mul(a3, 9));
++        s->u8[4 * c + 1] = (uint8_t)(x2_aes_mul(a0, 9) ^ x2_aes_mul(a1, 14)
++                                     ^ x2_aes_mul(a2, 11) ^ x2_aes_mul(a3, 13));
++        s->u8[4 * c + 2] = (uint8_t)(x2_aes_mul(a0, 13) ^ x2_aes_mul(a1, 9)
++                                     ^ x2_aes_mul(a2, 14) ^ x2_aes_mul(a3, 11));
++        s->u8[4 * c + 3] = (uint8_t)(x2_aes_mul(a0, 11) ^ x2_aes_mul(a1, 13)
++                                     ^ x2_aes_mul(a2, 9) ^ x2_aes_mul(a3, 14));
++    }
++}
++
++static inline void x2_aesimc(XMM *d, const XMM *a)
++{
++    XMM s = *a;
++    x2_aes_inv_mix(&s);
++    *d = s;
++}
++
++static inline void x2_aesdec(XMM *d, const XMM *a, const XMM *rk)
++{
++    XMM s = *a;
++    int i;
++    x2_aes_inv_sub_shift(&s);
++    x2_aes_inv_mix(&s);
++    for (i = 0; i < 16; i++) d->u8[i] = (uint8_t)(s.u8[i] ^ rk->u8[i]);
++}
++
++static inline void x2_aesdeclast(XMM *d, const XMM *a, const XMM *rk)
++{
++    XMM s = *a;
++    int i;
++    x2_aes_inv_sub_shift(&s);
++    for (i = 0; i < 16; i++) d->u8[i] = (uint8_t)(s.u8[i] ^ rk->u8[i]);
++}
++
++/* PCLMULQDQ: carry-less product of two selected 64-bit halves. */
++static inline void x2_pclmulqdq(XMM *d, const XMM *a, const XMM *b, unsigned imm)
++{
++    uint64_t x = a->u64[imm & 1], y = b->u64[(imm >> 4) & 1];
++    uint64_t lo = 0, hi = 0;
++    int i;
++    for (i = 0; i < 64; i++) {
++        if ((y >> i) & 1) {
++            lo ^= x << i;
++            if (i) hi ^= x >> (64 - i);
++        }
++    }
++    d->u64[0] = lo;
++    d->u64[1] = hi;
++}
++
++/* PCMPISTRI / PCMPESTRI string compare.
++ *
++ * Decoded exactly as the instruction defines it, and checked against the host
++ * for every imm8 on three haystacks (build/_psi_truth.txt):
++ *
++ *   imm8[1:0] element format (unsigned byte/word, signed byte/word)
++ *   imm8[3:2] aggregation, result bits index the SECOND operand
++ *   imm8[5:4] polarity
++ *   imm8[6]   index direction
++ *
++ * Aggregations 0/1/3 compare only the valid elements; aggregation 2 (equal
++ * each) compares all of them, so a null terminator shows up as a match.
++ *
++ * The masked polarities (imm8[5:4] = 10b/11b) are NOT modelled: the measured
++ * behaviour does not match either reading of the manual's mask rule, and this
++ * image never uses them (its immediates are 0x40/0x41/0x0c/0x0d/0x15). The
++ * lifter emits a RECOMP_TODO for them instead of guessing.
++ */
++static inline int x2_pcmpistr_core(CPU *c, const XMM *a, int lenA, const XMM *b, int lenB,
++                                  unsigned imm)
++{
++    const int words = imm & 1;
++    const int sgn = (imm >> 1) & 1;
++    const int agg = (imm >> 2) & 3;
++    const int pol = (imm >> 4) & 3;
++    const int msb = (imm >> 6) & 1;
++    const int ne = words ? 8 : 16;
++    int i, j;
++    unsigned res = 0;
++
++#define AE(k) (words ? (sgn ? (int)a->i16[k] : (int)a->u16[k]) \
++                     : (sgn ? (int)a->i8[k]  : (int)a->u8[k]))
++#define BE(k) (words ? (sgn ? (int)b->i16[k] : (int)b->u16[k]) \
++                     : (sgn ? (int)b->i8[k]  : (int)b->u8[k]))
++#define SETBIT(k) (res |= 1u << (k))
++
++    if (agg == 0) {                        /* equal any: B[i] in the set A */
++        for (i = 0; i < lenB; i++)
++            for (j = 0; j < lenA; j++)
++                if (BE(i) == AE(j)) { SETBIT(i); break; }
++    } else if (agg == 1) {                 /* ranges: pairs from A */
++        for (i = 0; i < lenB; i++)
++            for (j = 0; j + 1 < lenA; j += 2)
++                if (BE(i) >= AE(j) && BE(i) <= AE(j + 1)) { SETBIT(i); break; }
++    } else if (agg == 2) {                 /* equal each: every element */
++        for (i = 0; i < ne; i++)
++            if (AE(i) == BE(i)) SETBIT(i);
++    } else {                               /* equal ordered: A inside B */
++        if (lenA == 0) {
++            for (i = 0; i < lenB; i++) SETBIT(i);
++        } else {
++            for (i = 0; i + lenA <= lenB; i++) {
++                for (j = 0; j < lenA; j++)
++                    if (BE(i + j) != AE(j)) break;
++                if (j == lenA) SETBIT(i);
++            }
++        }
++    }
++#undef SETBIT
++#undef AE
++#undef BE
++
++    if (pol == 1) res = ~res;
++    res &= (1u << ne) - 1;
++
++    c->cf = res != 0;
++    c->zf = lenB < ne;
++    c->sf = lenA < ne;
++    c->of = res & 1;
++    c->pf = c->af = 0;
++
++    if (!res) return ne;
++    if (msb) {
++        int k = ne - 1;
++        while (!(res & (1u << k))) k--;
++        return k;
++    }
++    {
++        int k = 0;
++        while (!(res & (1u << k))) k++;
++        return k;
++    }
++}
++
++/* Implicit lengths: valid elements are those before the first null one. */
++static inline int x2_pcmpistr_len(const XMM *x, int words)
++{
++    int n = 0, ne = words ? 8 : 16;
++    if (words) {
++        while (n < ne && x->u16[n]) n++;
++    } else {
++        while (n < ne && x->u8[n]) n++;
++    }
++    return n;
++}
++
++static inline int x2_pcmpistri(CPU *c, const XMM *a, const XMM *b, unsigned imm)
++{
++    int words = imm & 1;
++    return x2_pcmpistr_core(c, a, x2_pcmpistr_len(a, words),
++                            b, x2_pcmpistr_len(b, words), imm);
++}
++
++static inline int x2_pcmpestri(CPU *c, const XMM *a, const XMM *b, unsigned imm,
++                              int lenA, int lenB)
++{
++    int ne = (imm & 1) ? 8 : 16;
++    if (lenA > ne) lenA = ne;
++    if (lenB > ne) lenB = ne;
++    return x2_pcmpistr_core(c, a, lenA, b, lenB, imm);
++}
++
+ /* x2ios: rdtsc reads a monotonic host counter provided by the runtime */
+ uint64_t x2_rdtsc(void);
+ 
+@@ -703,4 +1111,49 @@ void dispatch_jmp(CPU *c, uint64_t target);
+  * lifter emits without the generator having to add an include. */
+ #include "eh64.h"
+ 
++/* ---- x2ios: lock cmpxchg16b -------------------------------------------
++ *
++ * 16-byte compare-exchange has no portable C intrinsic (MSVC has
++ * _InterlockedCompareExchange128 on x86-64; arm64 has no single instruction
++ * and libatomic is not linked into the iOS build).  The guest only needs the
++ * semantics, so serialize through a spin lock.  rd64/wr64 already carry the
++ * guest memory ordering. */
++static long x2_cmpxchg16b_lock;
++static inline int x2_cmpxchg16b_acquire(void)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    return _InterlockedExchange(&x2_cmpxchg16b_lock, 1) == 0;
++#else
++    return __atomic_exchange_n(&x2_cmpxchg16b_lock, 1, __ATOMIC_ACQUIRE) == 0;
++#endif
++}
++static inline void x2_cmpxchg16b_release(void)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    _InterlockedExchange(&x2_cmpxchg16b_lock, 0);
++#else
++    __atomic_store_n(&x2_cmpxchg16b_lock, 0, __ATOMIC_RELEASE);
++#endif
++}
++/* Compares {*hi, *lo} with DEST:RAX-style memory at addr; on success stores
++ * new_hi:new_lo, otherwise writes the observed value back through lo/hi.
++ * Returns 1 on store (ZF=1). */
++static inline int x2_cmpxchg16b(uint64_t addr, uint64_t *lo, uint64_t *hi,
++                                uint64_t new_lo, uint64_t new_hi)
++{
++    while (!x2_cmpxchg16b_acquire()) {
++    }
++    uint64_t a = rd64(addr), b = rd64(addr + 8);
++    int ok = a == *lo && b == *hi;
++    if (ok) {
++        wr64(addr, new_lo);
++        wr64(addr + 8, new_hi);
++    } else {
++        *lo = a;
++        *hi = b;
++    }
++    x2_cmpxchg16b_release();
++    return ok;
++}
++
+ #endif /* RECOMP_CPU64_H */
+diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
+index c8a7c39..bc1b35d 100644
+--- a/tools/lift/lift64_cpu.py
++++ b/tools/lift/lift64_cpu.py
+@@ -326,6 +326,108 @@ VEX_CMP = {'vcomisd': 'comisd', 'vucomisd': 'ucomisd',
+            'vcomiss': 'comiss', 'vucomiss': 'ucomiss'}
+ 
+ VEX_FMA_RE = re.compile(r'^(vf(n?)m(add|sub))(132|213|231)(ss|sd|ps|pd)$')
++# FMA4 (AMD): VFMADDPS dst, src1, src2, src3 -> dst = src1*src2 + src3.
++# UnityPlayer.dll really contains these (120 sites), so the host CPU's own
++# instruction set is irrelevant; they must be translated like the FMA3 ones.
++VEX_FMA4_RE = re.compile(r'^vf(n?)m(add|sub)(ss|sd|ps|pd)$')
++
++# ---- AVX-256 --------------------------------------------------------------
++#
++# ymm k is (c->xmm[k], c->xmm_hi[k]).  A VEX.256 write stores both halves; a
++# VEX.128 write stores the low half and clears the high one (the lifter appends
++# that clear in vex()).
++VEX256_MOVE = frozenset({'vmovups', 'vmovupd', 'vmovaps', 'vmovapd',
++                         'vmovdqu', 'vmovdqa', 'vmovntdq', 'vmovntps',
++                         'vmovntpd'})
++
++VEX256_ARITH = {
++    'vaddps': ('f32', 4, '+'), 'vsubps': ('f32', 4, '-'),
++    'vmulps': ('f32', 4, '*'), 'vdivps': ('f32', 4, '/'),
++    'vaddpd': ('f64', 2, '+'), 'vsubpd': ('f64', 2, '-'),
++    'vmulpd': ('f64', 2, '*'), 'vdivpd': ('f64', 2, '/'),
++    'vaddsubps': ('f32', 4, '+-'), 'vaddsubpd': ('f64', 2, '+-'),
++}
++
++VEX256_MINMAX = {
++    'vminps': ('f32', 4, 'sse_minf'), 'vmaxps': ('f32', 4, 'sse_maxf'),
++    'vminpd': ('f64', 2, 'sse_mind'), 'vmaxpd': ('f64', 2, 'sse_maxd'),
++}
++
++VEX256_BITS = {
++    'vandps': '&', 'vandpd': '&', 'vandnps': 'andn', 'vandnpd': 'andn',
++    'vorps': '|', 'vorpd': '|', 'vxorps': '^', 'vxorpd': '^',
++    'vpand': '&', 'vpandn': 'andn', 'vpor': '|', 'vpxor': '^',
++}
++
++# Packed-compare predicates as capstone spells them.  Ordered forms compare
++# directly; the unordered ones test for NaN.
++def ufld_of(fld):
++    return 'u' + fld[1:]
++
++
++# Capstone spells the predicate suffix several ways (_oq quiet ordered, _os
++# signalling ordered, _uq/_us unordered, _q for ord), and the same predicate
++# can appear with different suffixes, so the suffix is stripped before lookup.
++VCMP_BASE = {
++    'eq': '==', 'lt': '<', 'nge': '<', 'le': '<=', 'ngt': '<=',
++    'gt': '>', 'nle': '>', 'ge': '>=', 'nlt': '>=', 'neq': '!=',
++    'false': '0', 'true': '1', 'ord': 'ord', 'unord': 'unord',
++}
++VCMP_PRED = dict(VCMP_BASE)
++for _b in list(VCMP_BASE):
++    for _suf in ('_oq', '_os', '_uq', '_us', '_q'):
++        VCMP_PRED[_b + _suf] = VCMP_BASE[_b]
++
++
++def vcmp_pred(name):
++    """'gt_oq' -> '>', 'eq_uq' -> '==', ...; None when it is not a predicate."""
++    if name in VCMP_PRED:
++        return VCMP_PRED[name]
++    return VCMP_BASE.get(name.split('_')[0])
++
++# VEX-encoded instructions whose first operand is read, not written: writing
++# the upper half clear for them would corrupt the register.
++VEX_NO_DEST = frozenset({
++    'vcomisd', 'vucomisd', 'vcomiss', 'vucomiss',
++    'vmovmskps', 'vmovmskpd', 'vpmovmskb', 'vtestps', 'vtestpd', 'vptest',
++    'vmaskmovps', 'vmaskmovpd', 'vpmaskmovd', 'vpmaskmovq',
++    'vldmxcsr', 'vstmxcsr', 'vzeroupper', 'vzeroall',
++})
++
++# Mnemonics that only exist in the AVX-256 tests above but whose 128-bit forms
++# the generic SSE path already handles.
++VEX128_EXTRA = frozenset({
++    'vpsllvq', 'vpsrlvq', 'vpsllvd', 'vpsrlvd',
++    'vblendvps', 'vblendvpd',
++    'vcvtsi2sd', 'vcvtsi2ss', 'vcvttsd2si', 'vcvttss2si', 'vcvtsd2si',
++    'vcvtss2si', 'vcvtdq2ps', 'vcvttps2dq', 'vcvtps2dq', 'vcvtpd2dq',
++    'vcvttpd2dq', 'vcvtps2pd', 'vcvtpd2ps',
++    'vroundss', 'vroundsd', 'vroundps', 'vroundpd',
++    'vldmxcsr', 'vstmxcsr', 'vpmovmskb', 'vshufps', 'vshufpd',
++    'vpmulld', 'vpblendvb', 'vpermilpd', 'vpermpd', 'vpermps',
++})
++
++
++# ---- MMX -----------------------------------------------------------------
++#
++# x2ios: Unity's own CRT implements strlen/memcmp with MMX (pxor mm0,mm0;
++# movq mm1,[rdi]; psadbw mm1,mm0), so these run on the very first string call.
++# The host CPU struct carries mm[8] next to xmm[16]; real hardware aliases
++# mm0-7 with x87 st(0-7), which this runtime does not model at all, so the
++# alias is the one place where the model differs (no code mixes the two here).
++MMX_MNEMONICS = frozenset({
++    'pshufw', 'movdq2q', 'pmaddubsw', 'palignr', 'pextrw',
++    'movq', 'movd', 'emms', 'pxor', 'pand', 'por', 'pandn',
++    'paddb', 'paddw', 'paddd', 'paddq', 'psubb', 'psubw', 'psubd', 'psubq',
++    'paddsb', 'paddsw', 'paddusb', 'paddusw', 'psubsb', 'psubsw', 'psubusb', 'psubusw',
++    'pcmpeqb', 'pcmpeqw', 'pcmpeqd', 'pcmpgtb', 'pcmpgtw', 'pcmpgtd',
++    'pminub', 'pmaxub', 'pminsw', 'pmaxsw',
++    'punpcklbw', 'punpckhbw', 'punpcklwd', 'punpckhwd', 'punpckldq', 'punpckhdq',
++    'packsswb', 'packssdw', 'packuswb',
++    'pmullw', 'pmulhw', 'pmulhuw', 'pmaddwd',
++    'psllw', 'psrlw', 'psraw', 'pslld', 'psrld', 'psrad', 'psllq', 'psrlq',
++    'psadbw',
++})
+ 
+ VEX_MNEMONICS = (frozenset(VEX_MOVE) | frozenset(VEX_SCALAR)
+                  | frozenset(VEX_PACKED) | frozenset(VEX_BITS) | frozenset(VEX_CMP))
+@@ -344,6 +446,14 @@ class VexInsn:
+ 
+ 
+ SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
++                    | frozenset({'mpsadbw', 'aesenc', 'aesenclast',
++                                 'aesdec', 'aesdeclast', 'aesimc',
++                                 'aeskeygenassist', 'pcmpistri', 'pcmpestri',
++                                 'pinsrb', 'pinsrd', 'pinsrq', 'pextrb',
++                                 'pextrd', 'pextrq', 'pmulld', 'roundss',
++                                 'roundsd', 'pmaddubsw', 'ldmxcsr',
++                                 'stmxcsr', 'pclmulqdq', 'ptest', 'pabsw',
++                                 'pabsd', 'blendvps', 'blendvpd'})
+                    | frozenset(PUNPCK) | frozenset(PACK) | frozenset(PSHIFT)
+                    | frozenset(PLANE) | frozenset(PSAT) | frozenset(PCMP)
+                    | frozenset(PMINMAX) | frozenset(PSHUF) | PINTEGER_MISC
+@@ -550,9 +660,13 @@ class Lifter:
+ 
+     def is_sse(self, insn):
+         m = insn.mnemonic
++        if re.match(r'^pmov[sz]x?[bwd][wdq]$', m):
++            return True
+         if m not in SSE64_MNEMONICS and not SSE_CMP_RE.match(m) \
+                 and not PACKED_CMP_RE.match(m):
+             return False
++        if re.match(r'^pmov[sz]x?[bwd][wdq]$', m) or re.match(r'^pmov[sz]xdq$', m):
++            return True
+         if m in SSE_AMBIGUOUS:
+             return any(self._is_xmm(o) for o in insn.operands)
+         return True
+@@ -572,11 +686,304 @@ class Lifter:
+             return 'c->xmm[%d]' % self._xi(op)
+         return 'rdxm(%s)' % self.addr_expr(insn, op)
+ 
++    # ---- MMX ---------------------------------------------------------------
++    def _is_mm(self, op):
++        return op.type == X86_OP_REG and self.rname(op.reg).startswith('mm')
++
++    def _mmi(self, op):
++        return int(self.rname(op.reg)[2:])
++
++    def is_mmx(self, insn):
++        m = insn.mnemonic.split()[-1]
++        return m == 'emms' or (m in MMX_MNEMONICS
++                               and any(self._is_mm(o) for o in insn.operands))
++
++    def _mm_src(self, insn, op):
++        if self._is_mm(op):
++            return 'c->mm[%d]' % self._mmi(op)
++        if op.type == X86_OP_REG:
++            return '(uint64_t)(%s)' % self.src(insn, op)
++        return 'rd64(%s)' % self.addr_expr(insn, op)
++
++    def _mmx_move(self, insn, m, d, s):
++        if self._is_mm(d):
++            k = self._mmi(d)
++            if m == 'movd':
++                return ['c->mm[%d] = (uint32_t)(%s);' % (k, self._mm_src(insn, s))]
++            return ['c->mm[%d] = %s;' % (k, self._mm_src(insn, s))]
++        if m == 'movd':
++            return [self.dst_write(insn, d, '(uint32_t)c->mm[%d]' % self._mmi(s))]
++        return ['wr64(%s, c->mm[%d]);' % (self.addr_expr(insn, d), self._mmi(s))]
++
++    def mmx(self, insn):
++        m = insn.mnemonic.split()[-1]
++        ops = insn.operands
++        if m == 'emms':
++            return ['/* emms: the x87 tag word is not modelled */']
++        d = ops[0]
++        s = ops[1] if len(ops) > 1 else None
++        if m == 'emms':
++            return ['/* emms: MMX/x87 tag words are not modelled */']
++        if m in ('movq', 'movd'):
++            return self._mmx_move(insn, m, d, s)
++
++        if m == 'pmaddubsw':
++            kk = self._mmi(d)
++            ssrc = self._mm_src(insn, s)
++            out = ['{ uint64_t _a = c->mm[%d], _s = %s; int32_t _t;' % (kk, ssrc)]
++            for i in range(4):
++                out.append(' _t = (int32_t)((int8_t *)&_a)[%d] * (int32_t)((uint8_t *)&_s)[%d]'
++                           ' + (int32_t)((int8_t *)&_a)[%d] * (int32_t)((uint8_t *)&_s)[%d];'
++                           ' ((int16_t *)&c->mm[%d])[%d] = (int16_t)(_t < -32768 ? -32768'
++                           ' : _t > 32767 ? 32767 : _t);'
++                           % (2 * i, 2 * i, 2 * i + 1, 2 * i + 1, kk, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m == 'palignr':
++            # (DEST:SRC) shifted right by imm bytes, low 8 bytes kept.
++            kk = self._mmi(d)
++            imm = ops[2].imm & 0xFF
++            return ['{ uint64_t _d = c->mm[%d], _s = %s; uint8_t _t[16];'
++                    ' memcpy(_t, &_s, 8); memcpy(_t + 8, &_d, 8);'
++                    ' memcpy(&c->mm[%d], _t + %d, 8); }'
++                    % (kk, self._mm_src(insn, s), kk, imm)]
++
++        if m == 'pextrw':
++            src = s if self._is_mm(s) else s
++            if self._is_mm(src):
++                return [self.dst_write(insn, d, '((uint16_t *)&c->mm[%d])[%d]'
++                                       % (self._mmi(src), ops[2].imm & 7))]
++            k2 = self._xi(src)
++            return [self.dst_write(insn, d, 'c->xmm[%d].u16[%d]'
++                                   % (k2, ops[2].imm & 7))]
++
++        if m == 'movdq2q':
++            return ['c->mm[%d] = c->xmm[%d].u64[0];'
++                    % (self._mmi(d), self._xi(s))]
++
++        if m == 'pshufw':
++            k = self._mmi(d)
++            imm = ops[2].imm & 0xFF
++            sel = [(imm >> (2 * i)) & 3 for i in range(4)]
++            return ['{ uint64_t _s = %s, _r = 0;'
++                    ' ((uint16_t *)&_r)[0] = ((uint16_t *)&_s)[%d];'
++                    ' ((uint16_t *)&_r)[1] = ((uint16_t *)&_s)[%d];'
++                    ' ((uint16_t *)&_r)[2] = ((uint16_t *)&_s)[%d];'
++                    ' ((uint16_t *)&_r)[3] = ((uint16_t *)&_s)[%d];'
++                    ' c->mm[%d] = _r; }'
++                    % (self._mm_src(insn, s), sel[0], sel[1], sel[2], sel[3], k)]
++
++        k = self._mmi(d)
++        src = self._mm_src(insn, s) if (s is not None and s.type != X86_OP_IMM) else '0'
++        if m in ('pxor', 'pand', 'por', 'pandn'):
++            if m == 'pandn':
++                return ['c->mm[%d] = ~c->mm[%d] & %s;' % (k, k, src)]
++            op = {'pxor': '^', 'pand': '&', 'por': '|'}[m]
++            return ['c->mm[%d] %s= %s;' % (k, op, src)]
++
++        if m in PLANE:
++            fld, n, op = PLANE[m]
++            n //= 2
++            ct = {'u8': 'uint8_t', 'u16': 'uint16_t', 'u32': 'uint32_t', 'u64': 'uint64_t'}[fld]
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s;' % (k, src)]
++            for i in range(n):
++                out.append(' ((%s *)&_d)[%d] = (%s)(((%s *)&_d)[%d] %s ((%s *)&_s)[%d]);'
++                           % (ct, i, ct, ct, i, op, ct, i))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m in PSAT:
++            fld, n, _sgn, add, lo, hi = PSAT[m]
++            n //= 2
++            ct = {'i8': 'int8_t', 'i16': 'int16_t', 'u8': 'uint8_t', 'u16': 'uint16_t'}[fld]
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s; int64_t _v;' % (k, src)]
++            for i in range(n):
++                out.append(' _v = (int64_t)((%s *)&_d)[%d] %s (int64_t)((%s *)&_s)[%d];'
++                           ' ((%s *)&_d)[%d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v);'
++                           % (ct, i, '+' if add else '-', ct, i, ct, i, ct, lo, lo, hi, hi))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m in PCMP:
++            fld, n, op = PCMP[m]
++            n //= 2
++            uct = {'u8': 'uint8_t', 'u16': 'uint16_t', 'u32': 'uint32_t', 'u64': 'uint64_t'}[fld.replace('i', 'u')]
++            ict = {'i8': 'int8_t', 'i16': 'int16_t', 'i32': 'int32_t', 'i64': 'int64_t'}[fld]
++            ones = (1 << (64 // n)) - 1
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s;' % (k, src)]
++            for i in range(n):
++                out.append(' ((%s *)&_d)[%d] = (((%s *)&_d)[%d] %s ((%s *)&_s)[%d])'
++                           ' ? UINT64_C(%d) : 0;' % (uct, i, ict, i, op, ict, i, ones))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m in PMINMAX:
++            fld, n, op = PMINMAX[m]
++            n //= 2
++            ct = {'u8': 'uint8_t', 'u16': 'uint16_t', 'i8': 'int8_t', 'i16': 'int16_t',
++                  'u32': 'uint32_t', 'i32': 'int32_t', 'u64': 'uint64_t'}[fld]
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s;' % (k, src)]
++            for i in range(n):
++                out.append(' ((%s *)&_d)[%d] = ((%s *)&_d)[%d] %s ((%s *)&_s)[%d]'
++                           ' ? ((%s *)&_d)[%d] : ((%s *)&_s)[%d];'
++                           % (ct, i, ct, i, op, ct, i, ct, i, ct, i))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m in PUNPCK:
++            fld, n, base = PUNPCK[m]
++            half = n // 2
++            if half == 0:
++                return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
++            ct = {'u8': 'uint8_t', 'u16': 'uint16_t', 'u32': 'uint32_t', 'u64': 'uint64_t'}[fld]
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s; uint64_t _r = 0;' % (k, src)]
++            for i in range(half):
++                out.append(' ((%s *)&_r)[%d] = ((%s *)&_d)[%d];' % (ct, 2 * i, ct, base + i))
++                out.append(' ((%s *)&_r)[%d] = ((%s *)&_s)[%d];' % (ct, 2 * i + 1, ct, base + i))
++            out.append(' c->mm[%d] = _r; }' % k)
++            return [''.join(out)]
++
++        if m in PACK:
++            sfld, dfld, n, lo, hi = PACK[m]
++            n //= 2
++            sct = {'i16': 'int16_t', 'i32': 'int32_t'}[sfld]
++            dct = {'i8': 'int8_t', 'i16': 'int16_t', 'u8': 'uint8_t'}[dfld]
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s; uint64_t _r = 0; int64_t _v;' % (k, src)]
++            for i in range(n):
++                out.append(' _v = (int64_t)((%s *)&_d)[%d];'
++                           ' ((%s *)&_r)[%d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v);'
++                           % (sct, i, dct, i, dct, lo, lo, hi, hi))
++                out.append(' _v = (int64_t)((%s *)&_s)[%d];'
++                           ' ((%s *)&_r)[%d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v);'
++                           % (sct, i, dct, n + i, dct, lo, lo, hi, hi))
++            out.append(' c->mm[%d] = _r; }' % k)
++            return [''.join(out)]
++
++        if m in PSHIFT and ops[1].type == X86_OP_REG:
++            fld, n, kind = PSHIFT[m]
++            n //= 2
++            bits = int(fld[1:])
++            ict = 'int%d_t' % bits
++            out = ['{ uint64_t _a = c->mm[%d], _c = %s; uint64_t _n = _c & 0xFF;'
++                   % (k, self._mm_src(insn, ops[1]))]
++            if n == 1:
++                if kind == 'l':
++                    out.append(' c->mm[%d] = (_n < 64) ? (_a << _n) : 0;' % k)
++                else:
++                    out.append(' c->mm[%d] = (_n < 64) ? (_a >> _n) : 0;' % k)
++            else:
++                out.append(' uint64_t _r = _a;')
++                for i in range(n):
++                    if kind == 'a':
++                        out.append(' ((%s *)&_r)[%d] = (%s)((_n < %d)'
++                                   ' ? (((%s)((%s *)&_a)[%d]) >> _n)'
++                                   ' : (((%s)((%s *)&_a)[%d]) >> %d));'
++                                   % (ict, i, ict, bits, ict, ict, i,
++                                      ict, ict, i, bits - 1))
++                    elif kind == 'l':
++                        out.append(' ((uint%d_t *)&_r)[%d] = (_n < %d)'
++                                   ' ? (uint%d_t)(((uint%d_t *)&_a)[%d] << _n) : 0;'
++                                   % (bits, i, bits, bits, bits, i))
++                    else:
++                        out.append(' ((uint%d_t *)&_r)[%d] = (_n < %d)'
++                                   ' ? (uint%d_t)(((uint%d_t *)&_a)[%d] >> _n) : 0;'
++                                   % (bits, i, bits, bits, bits, i))
++                out.append(' c->mm[%d] = _r;' % k)
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in PSHIFT:
++            fld, n, kind = PSHIFT[m]
++            n //= 2
++            # MMX shifts with an immediate are the common form `psraw mm, imm8`
++            cnt = ops[1]
++            # fld is 'u16'/'u32'/'u64' for the logical shifts and 'i16'/'i32'
++            # for the arithmetic ones (PSHIFT follows the SSE table).
++            bits = fld[1:]
++            ct = 'uint%s_t' % bits
++            ict = 'int%s_t' % bits
++            if cnt.type != X86_OP_IMM:
++                return [_todo(insn.address, '%s %s (variable count)' % (m, insn.op_str))]
++            sh = cnt.imm & 0xFF
++            width = int(bits)
++            out = ['{ uint64_t _d = c->mm[%d];' % k]
++            for i in range(n):
++                if kind == 'a':
++                    k2 = min(sh, width - 1)
++                    out.append(' ((%s *)&_d)[%d] = (%s)(((%s *)&_d)[%d] >> %d);'
++                               % (ct, i, ct, ict, i, k2))
++                else:
++                    expr = '0' if sh >= width else '((%s *)&_d)[%d] %s %d'
++                    if sh >= width:
++                        out.append(' ((%s *)&_d)[%d] = 0;' % (ct, i))
++                    else:
++                        out.append(' ((%s *)&_d)[%d] = (%s)(((%s *)&_d)[%d] %s %d);'
++                                   % (ct, i, ct, ct, i, '<<' if kind == 'l' else '>>', sh))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m in ('pmullw', 'pmulhw', 'pmulhuw'):
++            unsigned = m == 'pmulhuw'
++            fld = 'u16' if unsigned else 'i16'
++            ct = 'uint16_t' if unsigned else 'int16_t'
++            wide = 'uint32_t' if unsigned else 'int32_t'
++            shift = 0 if m == 'pmullw' else 16
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s;' % (k, src)]
++            for i in range(4):
++                out.append(' ((uint16_t *)&_d)[%d] = (uint16_t)(((%s)((%s *)&_d)[%d] *'
++                           ' (%s)((%s *)&_s)[%d]) >> %d);'
++                           % (i, wide, ct, i, wide, ct, i, shift))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m == 'pmaddwd':
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s;' % (k, src)]
++            for i in range(2):
++                out.append(' ((int32_t *)&_d)[%d] = (int32_t)((int32_t)((int16_t *)&_d)[%d]'
++                           ' * (int32_t)((int16_t *)&_s)[%d] + (int32_t)((int16_t *)&_d)[%d]'
++                           ' * (int32_t)((int16_t *)&_s)[%d]);'
++                           % (i, 2 * i, 2 * i, 2 * i + 1, 2 * i + 1))
++            out.append(' c->mm[%d] = _d; }' % k)
++            return [''.join(out)]
++
++        if m == 'psadbw':
++            out = ['{ uint64_t _d = c->mm[%d], _s = %s; uint64_t _t = 0; int _i;' % (k, src)]
++            out.append(' for (_i = 0; _i < 8; _i++) _t += (uint64_t)'
++                       '(((uint8_t *)&_d)[_i] > ((uint8_t *)&_s)[_i]'
++                       ' ? ((uint8_t *)&_d)[_i] - ((uint8_t *)&_s)[_i]'
++                       ' : ((uint8_t *)&_s)[_i] - ((uint8_t *)&_d)[_i]);')
++            out.append(' c->mm[%d] = _t; }' % k)
++            return [''.join(out)]
++
++        return [_todo(insn.address, '%s %s (mmx not modelled)' % (m, insn.op_str))]
++
+     # ---- AVX (VEX) --------------------------------------------------------
+     def is_vex(self, insn):
+         m = insn.mnemonic
+-        return (m in VEX_MNEMONICS or m in ('vzeroupper', 'vzeroall')
+-                or VEX_FMA_RE.match(m) is not None)
++        if m in VEX_MNEMONICS or m in ('vzeroupper', 'vzeroall'):
++            return True
++        if VEX_FMA_RE.match(m) is not None or VEX_FMA4_RE.match(m) is not None:
++            return True
++        if m.startswith('vp') and (m[1:] in PLANE or m[1:] in PSHIFT or m[1:] in PCMP):
++            return True
++        if m in ('vpmovmskb', 'vmovmskps', 'vmovmskpd',
++                 'vpshufd', 'vcvtdq2pd', 'vcvtsd2ss', 'vcvtss2sd'):
++            return True
++        if m in VEX128_EXTRA:
++            return True
++        if re.match(r'^vpmov[sz]x?[bwd][wdq]$', m):
++            return True
++        # Anything else VEX-encoded on an xmm/ymm operand goes to vex(), so an
++        # unknown instruction fails there with its own mnemonic instead of
++        # falling through to the integer decoder.
++        if m.startswith('v'):
++            for o in insn.operands:
++                if o.type == X86_OP_REG:
++                    n = self.rname(o.reg)
++                    if n.startswith('xmm') or n.startswith('ymm'):
++                        return True
++        return False
+ 
+     def _vex_elem(self, insn, op, fld):
+         if self._is_xmm(op):
+@@ -593,17 +1000,39 @@ class Lifter:
+             return ['{ XMM _a = %s, _b = %s; c->xmm[%d] = _a; c->xmm[%d].%s[0] = _b.%s[0]; }'
+                     % (self._xm(insn, a), self._xm(insn, b), k, k, fld, fld)]
+         out = self.sse(VexInsn(insn, m))
+-        if m in ('movsd', 'movss') and len(ops) == 2 and self._is_xmm(ops[1]):
++        if (m in ('movsd', 'movss') and len(ops) == 2
++                and self._is_xmm(ops[0]) and self._is_xmm(ops[1])):
+             # VEX reg-reg copy zeroes the upper half, unlike SSE's merge
+             out.append('c->xmm[%d].u64[1] = 0;' % self._xi(ops[0]))
+         return out
+ 
+     def vex(self, insn):
++        out = self._vex(insn)
++        # A VEX.128 write clears the destination's upper 128 bits; a legacy
++        # SSE write leaves them alone.  Modelling that is what lets 256-bit
++        # code mix widths on one register.
++        if (not self._is_256(insn) and insn.operands
++                and insn.mnemonic not in VEX_NO_DEST):
++            d = insn.operands[0]
++            if self._is_xmm(d):
++                k = self._xi(d)
++                out = list(out)
++                out.append('c->xmm_hi[%d].u64[0] = c->xmm_hi[%d].u64[1] = 0;' % (k, k))
++        return out
++
++    def _vex(self, insn):
+         m, ops, ea = insn.mnemonic, insn.operands, insn.address
++        d = ops[0] if ops else None
+         if m in ('vzeroupper', 'vzeroall'):
+-            return ['/* %s: upper halves are not modelled */' % m]
+-        if any(o.type == X86_OP_REG and o.size == 32 for o in ops):
+-            return [_todo(ea, '%s %s (256-bit AVX not modelled)' % (m, insn.op_str))]
++            # vzeroupper zeroes bits 255:128 of every ymm; vzeroall also
++            # clears the low halves.  Neither faults, so doing it exactly
++            # costs one memset.
++            if m == 'vzeroupper':
++                return ['memset(c->xmm_hi, 0, sizeof c->xmm_hi);']
++            return ['memset(c->xmm, 0, sizeof c->xmm);'
++                    ' memset(c->xmm_hi, 0, sizeof c->xmm_hi);']
++        if self._is_256(insn):
++            return self._vex256(insn)
+         if m in VEX_CMP:
+             return self.sse(VexInsn(insn, VEX_CMP[m]))
+         if m in VEX_MOVE:
+@@ -652,6 +1081,301 @@ class Lifter:
+             return ['{ XMM _a = %s, _b = %s; %s }'
+                     % (self._xm(insn, a), self._xm(insn, b), lanes)]
+ 
++        if m.startswith('vp') and m[1:] in PLANE:
++            fld, n, op = PLANE[m[1:]]
++            d, a, b = ops
++            k = self._xi(d)
++            out = ['{ XMM _a = %s, _b = %s;' % (self._xm(insn, a), self._xm(insn, b))]
++            for i in range(n):
++                out.append(' c->xmm[%d].%s[%d] = _a.%s[%d] %s _b.%s[%d];'
++                           % (k, fld, i, fld, i, op, fld, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m.startswith('vp') and m[1:] in PSHIFT:
++            fld, n, kind = PSHIFT[m[1:]]
++            d, a, cnt = ops
++            k = self._xi(d)
++            if cnt.type != X86_OP_IMM:
++                return [_todo(ea, '%s %s (variable shift)' % (m, insn.op_str))]
++            sh = cnt.imm & 0xFF
++            width = int(fld[1:])
++            if kind == 'a':
++                sh = min(sh, width - 1)
++                fmt = ' c->xmm[%d].%s[%d] = (%s)(_a.%s[%d] >> %d);'
++                cast = ('int%d_t' % width)
++            elif kind == 'l':
++                fmt = ' c->xmm[%d].%s[%d] = 0;' if sh >= width else ' c->xmm[%d].%s[%d] = _a.%s[%d] << %d;'
++                cast = None
++            else:
++                fmt = ' c->xmm[%d].%s[%d] = 0;' if sh >= width else ' c->xmm[%d].%s[%d] = _a.%s[%d] >> %d;'
++                cast = None
++            out = ['{ XMM _a = %s;' % self._xm(insn, a)]
++            for i in range(n):
++                if sh >= width and kind != 'a':
++                    out.append(fmt % (k, fld, i))
++                elif kind == 'a':
++                    out.append(fmt % (k, fld, i, cast, fld, i, sh))
++                else:
++                    out.append(fmt % (k, fld, i, fld, i, sh))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m.startswith('vp') and m[1:] in PCMP:
++            fld, n, op = PCMP[m[1:]]
++            d, a, b = ops
++            k = self._xi(d)
++            ufld = 'u' + fld[1:]
++            ones = (1 << (128 // n)) - 1
++            out = ['{ XMM _a = %s, _b = %s;' % (self._xm(insn, a), self._xm(insn, b))]
++            for i in range(n):
++                out.append(' c->xmm[%d].%s[%d] = (_a.%s[%d] %s _b.%s[%d]) ? UINT64_C(%d) : 0;'
++                           % (k, ufld, i, fld, i, op, fld, i, ones))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in ('vpmovmskb', 'vmovmskps', 'vmovmskpd'):
++            return self.sse(VexInsn(insn, m[1:]))
++
++        if m == 'vpshufd':
++            k = self._xi(d)
++            imm = ops[2].imm & 0xFF
++            sel = [(imm >> (2 * i)) & 3 for i in range(4)]
++            out = ['{ XMM _s = %s;' % self._xm(insn, ops[1])]
++            for i in range(4):
++                out.append(' c->xmm[%d].u32[%d] = _s.u32[%d];' % (k, i, sel[i]))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in ('vcvtdq2pd', 'vcvtsd2ss', 'vcvtss2sd'):
++            out = self.sse(VexInsn(insn, m[1:]))
++            out.append('c->xmm[%d].u64[1] = 0;' % self._xi(ops[0]))
++            return out
++
++        # ---- remaining AVX-128 forms ---------------------------------
++        if m == 'vpshufb':
++            return self._vex_pshufb(insn)
++
++        mm = re.match(r'^vpmov([sz])x?([bwd])([wdq])$', m)
++        if mm:
++            esz = {'b': 1, 'w': 2, 'd': 4}[mm.group(2)]
++            dsz = {'w': 2, 'd': 4, 'q': 8}[mm.group(3)]
++            return self._vex_pmov(insn, mm.group(1) == 's', esz, dsz)
++
++        if m in ('vpunpcklbw', 'vpunpckhbw', 'vpunpcklwd', 'vpunpckhwd',
++                 'vpunpckldq', 'vpunpckhdq', 'vpunpcklqdq', 'vpunpckhqdq'):
++            fld, n, _base = PUNPCK[m[1:]]
++            return self._vex_unpck(insn, fld, n, m[1:][6] == 'h')
++
++        if m in ('vunpcklpd', 'vunpckhpd'):
++            return self._vex_unpck(insn, 'f64', 1, m[7] == 'h')
++
++        if m in ('vsqrtss', 'vsqrtsd'):
++            fld = 'f32' if m == 'vsqrtss' else 'f64'
++            k = self._xi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', False)
++            b = self._src2(insn, ops[2], pre, '_b', False)
++            return ['{ ' + ' '.join(pre) + ' c->xmm[%d] = %s;'
++                    ' c->xmm[%d].%s[0] = sqrt%s(%s.%s[0]); }'
++                    % (k, a[0], k, fld, '' if fld == 'f64' else 'f', b[0], fld)]
++
++        mm = re.match(r'^vcmp(\w+)(ss|sd)$', m)
++        if mm and vcmp_pred(mm.group(1)) is not None:
++            pred = vcmp_pred(mm.group(1))
++            fld = 'f32' if mm.group(2) == 'ss' else 'f64'
++            ufld = 'u32' if fld == 'f32' else 'u64'
++            ones = '0xFFFFFFFFu' if fld == 'f32' else 'UINT64_C(0xFFFFFFFFFFFFFFFF)'
++            k = self._xi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', False)
++            b = self._src2(insn, ops[2], pre, '_b', False)
++            cond = '(%s.%s[0] %s %s.%s[0])' % (a[0], fld, pred, b[0], fld)
++            return ['{ ' + ' '.join(pre) + ' uint64_t _r = %s ? %s : 0;'
++                    ' c->xmm[%d] = %s; c->xmm[%d].%s[0] = _r; }'
++                    % (cond, ones, k, a[0], k, ufld)]
++
++        if m == 'vpmulld':
++            return self._vex_pint(insn, 'u32', 4, '*')
++
++        if m in ('vblendvps', 'vblendvpd'):
++            fld = 'f32' if m == 'vblendvps' else 'f64'
++            ln = 4 if fld == 'f32' else 2
++            k = self._xi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', False)
++            b = self._src2(insn, ops[2], pre, '_b', False)
++            msk = self._src2(insn, ops[3], pre, '_m', False)
++            sh = 31 if fld == 'f32' else 63
++            mfld = 'u32' if fld == 'f32' else 'u64'
++            body = []
++            for i in range(ln):
++                body.append(' c->xmm[%d].%s[%d] = (%s.%s[%d] >> %d) ? %s.%s[%d] : %s.%s[%d];'
++                            % (k, fld, i, msk[0], mfld, i, sh,
++                               b[0], fld, i, a[0], fld, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpsllvq', 'vpsrlvq', 'vpsllvd', 'vpsrlvd'):
++            esz = 8 if m.endswith('q') else 4
++            fld = 'u64' if esz == 8 else 'u32'
++            bits = esz * 8
++            ln = 2 if esz == 8 else 4
++            k = self._xi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', False)
++            b = self._src2(insn, ops[2], pre, '_b', False)
++            shr = 'r' in m[3:6]
++            body = []
++            for i in range(ln):
++                body.append(' c->xmm[%d].%s[%d] = (%s.%s[%d] >= %d) ? 0'
++                            ' : %s.%s[%d] %s %s.%s[%d];'
++                            % (k, fld, i, b[0], fld, i, bits, a[0], fld, i,
++                               '>>' if shr else '<<', b[0], fld, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpslldq', 'vpsrldq'):
++            k = self._xi(d)
++            sh = ops[2].imm & 0xFF
++            src = self._xm(insn, ops[1])
++            if sh >= 16:
++                return ['memset(&c->xmm[%d], 0, 16);' % k]
++            if m == 'vpslldq':
++                return ['{ XMM _a = %s; memset(&c->xmm[%d], 0, 16);'
++                        ' memcpy(&c->xmm[%d].u8[%d], _a.u8, %d); }'
++                        % (src, k, k, sh, 16 - sh)]
++            return ['{ XMM _a = %s; memset(&c->xmm[%d], 0, 16);'
++                    ' memcpy(&c->xmm[%d].u8, _a.u8 + %d, %d); }'
++                    % (src, k, k, sh, 16 - sh)]
++
++        if m in ('vshufps', 'vshufpd') and len(ops) == 4:
++            k = self._xi(d)
++            imm = ops[3].imm & 0xFF
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', False)
++            b = self._src2(insn, ops[2], pre, '_b', False)
++            body = []
++            if m == 'vshufps':
++                sel = [(imm >> (2 * i)) & 3 for i in range(4)]
++                body.append(' c->xmm[%d].u32[0] = %s.u32[%d];' % (k, a[0], sel[0]))
++                body.append(' c->xmm[%d].u32[1] = %s.u32[%d];' % (k, a[0], sel[1]))
++                body.append(' c->xmm[%d].u32[2] = %s.u32[%d];' % (k, b[0], sel[2]))
++                body.append(' c->xmm[%d].u32[3] = %s.u32[%d];' % (k, b[0], sel[3]))
++            else:
++                body.append(' c->xmm[%d].u64[0] = %s.u64[%d];' % (k, a[0], imm & 1))
++                body.append(' c->xmm[%d].u64[1] = %s.u64[%d];' % (k, b[0], (imm >> 1) & 1))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvtps2dq',
++                 'vcvtpd2dq', 'vcvttpd2dq', 'vcvtps2pd', 'vcvtpd2ps'):
++            k = self._xi(d)
++            pre = []
++            # vcvtdq2pd/vcvtps2pd read only the low half of a 128-bit source.
++            if m in ('vcvtdq2pd', 'vcvtps2pd'):
++                a = self._src2(insn, ops[1], pre, '_a', False)
++            else:
++                a = self._src2(insn, ops[1], pre, '_a', False)
++            body = []
++            if m == 'vcvtdq2ps':
++                for i in range(4):
++                    body.append(' c->xmm[%d].f32[%d] = (float)%s.i32[%d];'
++                                % (k, i, a[0], i))
++            elif m == 'vcvtdq2pd':
++                for i in range(2):
++                    body.append(' c->xmm[%d].f64[%d] = (double)%s.i32[%d];'
++                                % (k, i, a[0], i))
++                body.append(' c->xmm[%d].u64[1] = 0;' % k)
++            elif m in ('vcvttps2dq', 'vcvtps2dq'):
++                rnd = '' if m == 'vcvttps2dq' else 'nearbyint'
++                for i in range(4):
++                    body.append(' c->xmm[%d].i32[%d] = sse_cvtt_i32(%s((double)%s.f32[%d]));'
++                                % (k, i, rnd, a[0], i))
++            elif m in ('vcvtpd2dq', 'vcvttpd2dq'):
++                rnd = '' if m == 'vcvttpd2dq' else 'nearbyint'
++                for i in range(2):
++                    body.append(' c->xmm[%d].i32[%d] = sse_cvtt_i32(%s(%s.f64[%d]));'
++                                % (k, i, rnd, a[0], i))
++                body.append(' c->xmm[%d].u64[1] = 0;' % k)
++            elif m == 'vcvtps2pd':
++                for i in range(2):
++                    body.append(' c->xmm[%d].f64[%d] = (double)%s.f32[%d];'
++                                % (k, i, a[0], i))
++            else:                       # vcvtpd2ps
++                for i in range(2):
++                    body.append(' c->xmm[%d].f32[%d] = (float)%s.f64[%d];'
++                                % (k, i, a[0], i))
++                for i in range(2, 4):
++                    body.append(' c->xmm[%d].u32[%d] = 0;' % (k, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vcvtsi2sd', 'vcvtsi2ss'):
++            k = self._xi(d)
++            src = self.src_ext(insn, ops[2], ops[2].size)
++            if m == 'vcvtsi2sd':
++                val = '(double)(%s)' % src
++                fld = 'f64'
++            else:
++                val = '(float)(%s)' % src
++                fld = 'f32'
++            return ['{ XMM _d = %s; _d.%s[0] = %s; c->xmm[%d] = _d; }'
++                    % (self._xm(insn, ops[1]), fld, val, k)]
++
++        if m in ('vcvttsd2si', 'vcvttss2si', 'vcvtsd2si', 'vcvtss2si'):
++            fld = 'f64' if 'sd' in m else 'f32'
++            rnd = '' if 'cvtt' in m else 'nearbyint'
++            src = self._xm(insn, ops[1])
++            if self._is_xmm(d):
++                return [_todo(ea, '%s %s (xmm destination)' % (m, insn.op_str))]
++            if d.size == 8:
++                val = '(uint64_t)sse_cvtt_i64(%s((double)%s.%s[0]))' % (rnd, src, fld)
++            else:
++                val = '(uint32_t)sse_cvtt_i32(%s((double)%s.%s[0]))' % (rnd, src, fld)
++            return [self.dst_write(insn, d, val)]
++
++        if m in ('vroundss', 'vroundsd'):
++            k = self._xi(d)
++            imm = ops[3].imm & 0xFF
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', False)
++            b = self._src2(insn, ops[2], pre, '_b', False)
++            mode = ('(unsigned)((c->mxcsr >> 13) & 3)' if imm & 8
++                    else str(imm & 3))
++            if m == 'vroundss':
++                body = (' c->xmm[%d] = %s; c->xmm[%d].f32[0] ='
++                        ' (float)x2_round((double)%s.f32[0], %s);'
++                        % (k, a[0], k, b[0], mode))
++            else:
++                body = (' c->xmm[%d] = %s; c->xmm[%d].f64[0] ='
++                        ' x2_round(%s.f64[0], %s);' % (k, a[0], k, b[0], mode))
++            return ['{ ' + ' '.join(pre) + body + ' }']
++
++        if m == 'vldmxcsr':
++            return ['c->mxcsr = rd32(%s);' % self.addr_expr(insn, ops[0])]
++        if m == 'vstmxcsr':
++            return ['wr32(%s, c->mxcsr);' % self.addr_expr(insn, ops[0])]
++
++        mm = re.match(r'^vperm(ilps|ilpd|q|d|ps|pd)$', m)
++        if mm:
++            if m.startswith('vpermil'):
++                fld = 'f32' if 'ps' in m else 'f64'
++                return self._vex_permil(insn, fld, 4 if fld == 'f32' else 2)
++            if m == 'vpermq' and ops[2].type == X86_OP_IMM:
++                k = self._xi(d)
++                imm = ops[2].imm & 0xFF
++                sel = [(imm >> (2 * i)) & 3 for i in range(4)]
++                src = self._xm(insn, ops[1])
++                body = []
++                for i in range(4):
++                    body.append(' c->xmm[%d].u64[%d] = _a.u64[%d];'
++                                % (k, i % 2, sel[i]))
++                    if i == 1:
++                        body = ['{ XMM _a = %s;' % src] + body
++                body.append(' }')
++                return [''.join(body)]
++
++        f4 = VEX_FMA4_RE.match(m)
++        if f4:
++            return self._vex_fma4(insn, f4)
++
+         f = VEX_FMA_RE.match(m)
+         if f is None:
+             return [_todo(ea, '%s %s' % (m, insn.op_str))]
+@@ -679,6 +1403,622 @@ class Lifter:
+                        % (k, fld, i, fn, ca, fld, i, fld, i, cc, fld, i) for i in range(n))
+         return pre + body + ' }'
+ 
++    # ---- x2ios: vector helpers shared by the 128- and 256-bit paths --------
++    def _is_ymm(self, op):
++        return op.type == X86_OP_REG and self.rname(op.reg).startswith('ymm')
++
++    def _yi(self, op):
++        if self._is_ymm(op):
++            return int(self.rname(op.reg)[3:])
++        return self._xi(op)
++
++    def _is_256(self, insn):
++        return any(o.size == 32 for o in insn.operands)
++
++    def _dst2(self, k, wide):
++        out = ['c->xmm[%d]' % k]
++        if wide:
++            out.append('c->xmm_hi[%d]' % k)
++        return out
++
++    def _src2(self, insn, op, pre, name, wide):
++        """Load a vector source into temps; returns one C name per 128 half.
++
++        Loading first is what makes `vaddps ymm0, ymm0, ymm0` and every other
++        in-place form correct: the destination is written only after all
++        sources have been read.
++        """
++        if op.type == X86_OP_REG:
++            j = self._yi(op)
++            refs = ['c->xmm[%d]' % j]
++            if wide:
++                refs.append('c->xmm_hi[%d]' % j)
++            for i, r in enumerate(refs):
++                pre.append('XMM %s%d = %s;' % (name, i, r))
++            return ['%s%d' % (name, i) for i in range(len(refs))]
++        if wide:
++            pre.append('XMM %s0, %s1; rd256(%s, &%s0, &%s1);'
++                       % (name, name, self.addr_expr(insn, op), name, name))
++            return ['%s0' % name, '%s1' % name]
++        pre.append('XMM %s0; rd128(%s, &%s0);' % (name, self.addr_expr(insn, op), name))
++        return ['%s0' % name]
++
++    # ---- lane-wise families ----------------------------------------------
++    def _vex_lane(self, insn, fld, n, op):
++        wide = self._is_256(insn)
++        d = insn.operands[0]
++        k = self._yi(d)
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(n):
++                o = ('+' if i % 2 == 0 else '-') if op == '+-' else op
++                body.append(' %s.%s[%d] = %s.%s[%d] %s %s.%s[%d];'
++                            % (dst, fld, i, a[h], fld, i, o, b[h], fld, i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_minmax(self, insn, fld, n, fn):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(n):
++                body.append(' %s.%s[%d] = %s(%s.%s[%d], %s.%s[%d]);'
++                            % (dst, fld, i, fn, a[h], fld, i, b[h], fld, i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_bits(self, insn, op):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(2):
++                if op == 'andn':
++                    body.append(' %s.u64[%d] = ~%s.u64[%d] & %s.u64[%d];'
++                                % (dst, i, a[h], i, b[h], i))
++                else:
++                    body.append(' %s.u64[%d] = %s.u64[%d] %s %s.u64[%d];'
++                                % (dst, i, a[h], i, op, b[h], i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_pint(self, insn, fld, n, op):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(n):
++                body.append(' %s.%s[%d] = %s.%s[%d] %s %s.%s[%d];'
++                            % (dst, fld, i, a[h], fld, i, op, b[h], fld, i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_pcmp(self, insn, fld, n, op):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        ufld = 'u' + fld[1:]
++        ones = (1 << (128 // n)) - 1
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(n):
++                body.append(' %s.%s[%d] = (%s.%s[%d] %s %s.%s[%d])'
++                            ' ? UINT64_C(%d) : 0;'
++                            % (dst, ufld, i, a[h], fld, i, op, b[h], fld, i, ones))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_fcmp(self, insn, pred, fld, n):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        ufld = 'u32' if fld == 'f32' else 'u64'
++        ones = '0xFFFFFFFFu' if fld == 'f32' else 'UINT64_C(0xFFFFFFFFFFFFFFFF)'
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(n):
++                if pred == 'ord':
++                    cond = '(%s.%s[%d] == %s.%s[%d] && %s.%s[%d] == %s.%s[%d])' % (
++                        a[h], fld, i, a[h], fld, i, b[h], fld, i, b[h], fld, i)
++                elif pred == 'unord':
++                    cond = '(%s.%s[%d] != %s.%s[%d] || %s.%s[%d] != %s.%s[%d])' % (
++                        a[h], fld, i, a[h], fld, i, b[h], fld, i, b[h], fld, i)
++                elif pred in ('0', '1'):
++                    cond = pred
++                else:
++                    cond = '(%s.%s[%d] %s %s.%s[%d])' % (
++                        a[h], fld, i, pred, b[h], fld, i)
++                body.append(' %s.%s[%d] = %s ? %s : 0;'
++                            % (dst, ufld, i, cond, ones))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_pshift(self, insn, fld, n, kind):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        cnt = insn.operands[2]
++        bits = int(fld[1:])
++        ict = 'int%d_t' % bits
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        body = []
++        if cnt.type == X86_OP_IMM:
++            sh = cnt.imm & 0xFF
++            for h, dst in enumerate(self._dst2(k, wide)):
++                for i in range(n):
++                    if kind == 'a':
++                        body.append(' %s.%s[%d] = (%s)(%s.%s[%d] >> %d);'
++                                    % (dst, fld, i, ict, a[h], fld, i,
++                                       min(sh, bits - 1)))
++                    elif sh >= bits:
++                        body.append(' %s.%s[%d] = 0;' % (dst, fld, i))
++                    else:
++                        body.append(' %s.%s[%d] = %s.%s[%d] %s %d;'
++                                    % (dst, fld, i, a[h], fld, i,
++                                       '<<' if kind == 'l' else '>>', sh))
++        else:
++            # Count vector: one shift count per lane, taken from the low bits.
++            b = self._src2(insn, cnt, pre, '_c', wide)
++            mask = bits - 1
++            for h, dst in enumerate(self._dst2(k, wide)):
++                for i in range(n):
++                    if kind == 'a':
++                        body.append(' %s.%s[%d] = (%s)(%s.%s[%d]'
++                                    ' >> ((%s.%s[%d] < %d) ? %s.%s[%d] : %d));'
++                                    % (dst, fld, i, ict, a[h], fld, i,
++                                       b[h], fld, i, bits, b[h], fld, i, mask))
++                    elif kind == 'l':
++                        body.append(' %s.%s[%d] = %s.%s[%d]'
++                                    ' << ((%s.%s[%d] < %d) ? %s.%s[%d] : %d);'
++                                    % (dst, fld, i, a[h], fld, i,
++                                       b[h], fld, i, bits, b[h], fld, i, mask))
++                    else:
++                        body.append(' %s.%s[%d] = (%s.%s[%d] < %d)'
++                                    ' ? (%s.%s[%d] >> %s.%s[%d]) : 0;'
++                                    % (dst, fld, i, b[h], fld, i, bits,
++                                       a[h], ufld_of(fld), i, b[h], fld, i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_fma3(self, insn, f):
++        negate, sub, order, suf = (f.group(2) == 'n', f.group(3) == 'sub',
++                                   f.group(4), f.group(5))
++        wide = self._is_256(insn)
++        d, s2, s3 = insn.operands
++        k = self._yi(d)
++        fld = 'f64' if suf in ('sd', 'pd') else 'f32'
++        n = 2 if fld == 'f64' else 4
++        pre = []
++        # Operand order 132: d*s3 + s2, 213: s2*d + s3, 231: s2*s3 + d.
++        a_op, b_op, c_op = {'132': (d, s3, s2), '213': (s2, d, s3),
++                            '231': (s2, s3, d)}[order]
++        a = self._src2(insn, a_op, pre, '_a', wide)
++        b = self._src2(insn, b_op, pre, '_b', wide)
++        c = self._src2(insn, c_op, pre, '_c', wide)
++        fn = 'fma' if fld == 'f64' else 'fmaf'
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            if suf in ('sd', 'ss'):
++                body.append(' %s.%s[0] = %s(%s%s.%s[0], %s.%s[0], %s%s.%s[0]);'
++                            % (dst, fld, fn, '-' if negate else '', a[h], fld,
++                               b[h], fld, '-' if sub else '', c[h], fld))
++                body.append(' %s.u64[1] = 0;' % dst)
++            else:
++                for i in range(n):
++                    body.append(' %s.%s[%d] = %s(%s%s.%s[%d], %s.%s[%d], %s%s.%s[%d]);'
++                                % (dst, fld, i, fn, '-' if negate else '', a[h], fld, i,
++                                   b[h], fld, i, '-' if sub else '', c[h], fld, i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_fma4(self, insn, f):
++        negate, sub, suf = (f.group(1) == 'n', f.group(2) == 'sub', f.group(3))
++        wide = self._is_256(insn)
++        d = insn.operands[0]
++        k = self._yi(d)
++        fld = 'f64' if suf in ('sd', 'pd') else 'f32'
++        n = 2 if fld == 'f64' else 4
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        c = self._src2(insn, insn.operands[3], pre, '_c', wide)
++        fn = 'fma' if fld == 'f64' else 'fmaf'
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            if suf in ('sd', 'ss'):
++                body.append(' %s.%s[0] = %s(%s%s.%s[0], %s.%s[0], %s%s.%s[0]);'
++                            % (dst, fld, fn, '-' if negate else '', a[h], fld,
++                               b[h], fld, '-' if sub else '', c[h], fld))
++                body.append(' %s.u64[1] = 0;' % dst)
++            else:
++                for i in range(n):
++                    body.append(' %s.%s[%d] = %s(%s%s.%s[%d], %s.%s[%d], %s%s.%s[%d]);'
++                                % (dst, fld, i, fn, '-' if negate else '', a[h], fld, i,
++                                   b[h], fld, i, '-' if sub else '', c[h], fld, i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_pmov(self, insn, sign, esz, dsz):
++        """pmovzx/pmovsx widening move, 128 or 256 bits of destination."""
++        wide = self._is_256(insn)
++        d = insn.operands[0]
++        s = insn.operands[1]
++        k = self._yi(d)
++        n = (32 if wide else 16) // dsz
++        sct = {'1': ('i8', 'u8'), '2': ('i16', 'u16'), '4': ('i32', 'u32')}[str(esz)]
++        if s.type == X86_OP_REG:
++            pre = ['XMM _s = c->xmm[%d];' % self._xi(s)]
++        else:
++            pre = ['XMM _s; memset(&_s, 0, sizeof _s);'
++                   ' memcpy(&_s, (void *)(uintptr_t)%s, %d);'
++                   % (self.addr_expr(insn, s), n * esz)]
++        body = []
++        lane = 0
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(16 // dsz):
++                src = '_s.%s[%d]' % (sct[0] if sign else sct[1], lane)
++                lane += 1
++                if dsz == 8:
++                    body.append(' %s.u64[%d] = (uint64_t)(int64_t)(%s);'
++                                % (dst, i, src))
++                elif dsz == 4:
++                    body.append(' %s.u32[%d] = (uint32_t)(%s);' % (dst, i, src))
++                elif dsz == 2:
++                    body.append(' %s.u16[%d] = (uint16_t)(%s);' % (dst, i, src))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_unpck(self, insn, fld, n, hi):
++        """n = elements taken from each source per 64-bit half (PUNPCK's
++        convention), so the 128-bit result holds 2n of them."""
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        base = n if hi else 0
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for i in range(n):
++                body.append(' %s.%s[%d] = %s.%s[%d];'
++                            % (dst, fld, 2 * i, a[h], fld, base + i))
++                body.append(' %s.%s[%d] = %s.%s[%d];'
++                            % (dst, fld, 2 * i + 1, b[h], fld, base + i))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_permil(self, insn, fld, n):
++        """vpermilps/vpermilpd: imm8 form, per 128-bit lane."""
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        body = []
++        imm = insn.operands[2]
++        if imm.type == X86_OP_IMM:
++            v = imm.imm & 0xFF
++            sel = [(v >> (2 * i)) & 3 for i in range(4)] if fld == 'f32' else [(v >> i) & 1 for i in range(4)]
++            for h, dst in enumerate(self._dst2(k, wide)):
++                for i in range(n):
++                    body.append(' %s.%s[%d] = %s.%s[%d];'
++                                % (dst, fld, i, a[h], fld, sel[i]))
++        else:
++            b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++            if fld == 'f32':
++                idx = lambda h, i: '%s.u32[%d] & 3' % (b[h], i)
++            else:
++                idx = lambda h, i: '%s.u64[%d] & 1' % (b[h], i)
++            for h, dst in enumerate(self._dst2(k, wide)):
++                for i in range(n):
++                    body.append(' %s.%s[%d] = %s.%s[%s];'
++                                % (dst, fld, i, a[h], fld, idx(h, i)))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex_pshufb(self, insn):
++        wide = self._is_256(insn)
++        k = self._yi(insn.operands[0])
++        pre = []
++        a = self._src2(insn, insn.operands[1], pre, '_a', wide)
++        b = self._src2(insn, insn.operands[2], pre, '_b', wide)
++        body = []
++        for h, dst in enumerate(self._dst2(k, wide)):
++            for j in range(16):
++                body.append(' %s.u8[%d] = (%s.u8[%d] & 0x80) ? 0'
++                            ' : %s.u8[%s.u8[%d] & 15];'
++                            % (dst, j, b[h], j, a[h], b[h], j))
++        return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++    def _vex256(self, insn):
++        m, ops, ea = insn.mnemonic, insn.operands, insn.address
++        d = ops[0]
++
++        # ---- moves and stores ----
++        if m in VEX256_MOVE:
++            if self._is_ymm(d):
++                k = self._yi(d)
++                s = ops[1]
++                if s.type == X86_OP_REG:
++                    j = self._yi(s)
++                    return ['c->xmm[%d] = c->xmm[%d]; c->xmm_hi[%d] = c->xmm_hi[%d];'
++                            % (k, j, k, j)]
++                return ['rd256(%s, &c->xmm[%d], &c->xmm_hi[%d]);'
++                        % (self.addr_expr(insn, s), k, k)]
++            k = self._yi(ops[1])
++            return ['wr256(%s, &c->xmm[%d], &c->xmm_hi[%d]);'
++                    % (self.addr_expr(insn, d), k, k)]
++
++        if m in VEX256_ARITH:
++            return self._vex_lane(insn, *VEX256_ARITH[m])
++        if m in VEX256_MINMAX:
++            return self._vex_minmax(insn, *VEX256_MINMAX[m])
++        if m in VEX256_BITS:
++            return self._vex_bits(insn, VEX256_BITS[m])
++
++        if m.startswith('vp') and m[1:] in PLANE:
++            return self._vex_pint(insn, *PLANE[m[1:]])
++        if m.startswith('vp') and m[1:] in PCMP:
++            return self._vex_pcmp(insn, *PCMP[m[1:]])
++        if m.startswith('vp') and m[1:] in PSHIFT:
++            return self._vex_pshift(insn, *PSHIFT[m[1:]])
++        if m == 'vpmulld':
++            return self._vex_pint(insn, 'u32', 4, '*')
++
++        if m in ('vunpcklps', 'vunpckhps', 'vunpcklpd', 'vunpckhpd'):
++            fld = 'f32' if m.endswith('ps') else 'f64'
++            return self._vex_unpck(insn, fld, 2 if fld == 'f32' else 1,
++                                   'h' in m[6:8])
++
++        if m == 'vpshufd':
++            k = self._yi(d)
++            imm = ops[2].imm & 0xFF
++            sel = [(imm >> (2 * i)) & 3 for i in range(4)]
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(4):
++                    body.append(' %s.u32[%d] = %s.u32[%d];' % (dst, i, a[h], sel[i]))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m == 'vpshufb':
++            return self._vex_pshufb(insn)
++
++        if m in ('vpermilps', 'vpermilpd'):
++            fld = 'f32' if m.endswith('ps') else 'f64'
++            return self._vex_permil(insn, fld, 4 if fld == 'f32' else 2)
++
++        if m == 'vpermq' and ops[2].type == X86_OP_IMM:
++            k = self._yi(d)
++            imm = ops[2].imm & 0xFF
++            sel = [(imm >> (2 * i)) & 3 for i in range(4)]
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            src = ['%s.u64[0]' % a[0], '%s.u64[1]' % a[0],
++                   '%s.u64[0]' % a[1], '%s.u64[1]' % a[1]]
++            dst = self._dst2(k, True)
++            body = []
++            for i in range(4):
++                body.append(' %s.u64[%d] = %s;' % (dst[i // 2], i % 2, src[sel[i]]))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpermd', 'vpermps'):
++            k = self._yi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            b = self._src2(insn, ops[2], pre, '_b', True)
++            dst = self._dst2(k, True)
++            body = [' uint32_t _s[8], _x[8], _r[8]; int _i;',
++                    ' memcpy(_s, &%s, 16); memcpy(_s + 4, &%s, 16);' % (a[0], a[1]),
++                    ' memcpy(_x, &%s, 16); memcpy(_x + 4, &%s, 16);' % (b[0], b[1]),
++                    ' for (_i = 0; _i < 8; _i++) _r[_i] = _s[_x[_i] & 7];',
++                    ' memcpy(&%s, _r, 16); memcpy(&%s, _r + 4, 16);'
++                    % (dst[0], dst[1])]
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpmovmskb', 'vmovmskps', 'vmovmskpd'):
++            k = self._yi(ops[1])
++            lo = {'vpmovmskb': 'sse_pmovmskb', 'vmovmskps': 'sse_movmskps',
++                  'vmovmskpd': 'sse_movmskpd'}[m]
++            shift = 16 if m == 'vpmovmskb' else (4 if m == 'vmovmskps' else 2)
++            return ['{ XMM _l = c->xmm[%d], _h = c->xmm_hi[%d]; %s }'
++                    % (k, k, self.dst_write(
++                        insn, d, '((uint32_t)%s(&_l) | ((uint32_t)%s(&_h) << %d))'
++                        % (lo, lo, shift)))]
++
++        if m in ('vextractf128', 'vextracti128'):
++            k = self._yi(ops[1])
++            hi = ops[2].imm & 1
++            if self._is_xmm(d):
++                j = self._xi(d)
++                src = ('c->xmm_hi[%d]' % k) if hi else ('c->xmm[%d]' % k)
++                return ['c->xmm[%d] = %s; c->xmm_hi[%d].u64[0] = c->xmm_hi[%d].u64[1] = 0;'
++                        % (j, src, j, j)]
++            return ['wr128(%s, %s);'
++                    % (self.addr_expr(insn, d),
++                       ('&c->xmm_hi[%d]' % k) if hi else ('&c->xmm[%d]' % k))]
++
++        if m in ('vinsertf128', 'vinserti128'):
++            k = self._yi(d)
++            j = self._yi(ops[1])
++            hi = ops[3].imm & 1
++            s = ops[2]
++            load = ('XMM _s = c->xmm[%d];' % self._xi(s) if s.type == X86_OP_REG
++                    else 'XMM _s; rd128(%s, &_s);' % self.addr_expr(insn, s))
++            put = ('c->xmm_hi[%d] = _s;' % k) if hi else ('c->xmm[%d] = _s;' % k)
++            return ['{ %s c->xmm[%d] = c->xmm[%d]; c->xmm_hi[%d] = c->xmm_hi[%d]; %s }'
++                    % (load, k, j, k, j, put)]
++
++        if m == 'vbroadcastf128':
++            k = self._yi(d)
++            return ['{ XMM _t; rd128(%s, &_t); c->xmm[%d] = _t; c->xmm_hi[%d] = _t; }'
++                    % (self.addr_expr(insn, ops[1]), k, k)]
++
++        if m in ('vbroadcastss', 'vbroadcastsd'):
++            k = self._yi(d)
++            fld = 'f32' if m == 'vbroadcastss' else 'f64'
++            ln = 4 if fld == 'f32' else 2
++            s = ops[1]
++            if s.type == X86_OP_REG:
++                load = 'double _v = c->xmm[%d].%s[0];' % (self._xi(s), fld)
++            else:
++                load = ('float _v = rdss(%s);' % self.addr_expr(insn, s)
++                        if m == 'vbroadcastss'
++                        else 'double _v = rdsd(%s);' % self.addr_expr(insn, s))
++            body = [load]
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(ln):
++                    body.append(' %s.%s[%d] = (%s)_v;'
++                                % (dst, fld, i, 'float' if fld == 'f32' else 'double'))
++            return ['{ ' + ''.join(body) + ' }']
++
++        if m in ('vrcpps', 'vrsqrtps', 'vsqrtps', 'vsqrtpd'):
++            fn = {'vrcpps': 'sse_rcp', 'vrsqrtps': 'sse_rsqrt',
++                  'vsqrtps': 'sqrtf', 'vsqrtpd': 'sqrt'}[m]
++            fld = 'f32' if m != 'vsqrtpd' else 'f64'
++            ln = 4 if fld == 'f32' else 2
++            k = self._yi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(ln):
++                    body.append(' %s.%s[%d] = %s(%s.%s[%d]);'
++                                % (dst, fld, i, fn, a[h], fld, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        mm = re.match(r'^vcmp(\w+)(ps|pd)$', m)
++        if mm and vcmp_pred(mm.group(1)) is not None:
++            fld = 'f32' if mm.group(2) == 'ps' else 'f64'
++            return self._vex_fcmp(insn, vcmp_pred(mm.group(1)), fld,
++                                  4 if fld == 'f32' else 2)
++
++        f4 = VEX_FMA4_RE.match(m)
++        if f4:
++            return self._vex_fma4(insn, f4)
++        f3 = VEX_FMA_RE.match(m)
++        if f3:
++            return self._vex_fma3(insn, f3)
++
++        if m in ('vblendvps', 'vblendvpd'):
++            fld = 'f32' if m == 'vblendvps' else 'f64'
++            ln = 4 if fld == 'f32' else 2
++            k = self._yi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            b = self._src2(insn, ops[2], pre, '_b', True)
++            msk = self._src2(insn, ops[3], pre, '_m', True)
++            sh = 31 if fld == 'f32' else 63
++            mfld = 'u32' if fld == 'f32' else 'u64'
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(ln):
++                    body.append(' %s.%s[%d] = (%s.%s[%d] >> %d) ? %s.%s[%d] : %s.%s[%d];'
++                                % (dst, fld, i, msk[h], mfld, i, sh,
++                                   b[h], fld, i, a[h], fld, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpmaskmovd', 'vpmaskmovq'):
++            esz = 4 if m.endswith('d') else 8
++            fld = 'u32' if esz == 4 else 'u64'
++            ln = 4 if esz == 4 else 2
++            sh = 31 if esz == 4 else 63
++            rd, wr = ('rd32', 'wr32') if esz == 4 else ('rd64', 'wr64')
++            if d.type == X86_OP_REG:
++                k = self._yi(d)
++                pre = []
++                msk = self._src2(insn, ops[1], pre, '_m', True)
++                addr = self.addr_expr(insn, ops[2])
++                body = []
++                for h, dst in enumerate(self._dst2(k, True)):
++                    for i in range(ln):
++                        body.append(' %s.%s[%d] = (%s.%s[%d] >> %d) ? %s(%s + %d) : 0;'
++                                    % (dst, fld, i, msk[h], fld, i, sh, rd, addr,
++                                       h * 16 + i * esz))
++                return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++            k = self._yi(ops[1])
++            pre = []
++            msk = self._src2(insn, ops[2], pre, '_m', True)
++            addr = self.addr_expr(insn, d)
++            body = []
++            for h in range(2):
++                src = ('c->xmm[%d]' % k) if h == 0 else ('c->xmm_hi[%d]' % k)
++                for i in range(ln):
++                    body.append(' if (%s.%s[%d] >> %d) %s(%s + %d, %s.%s[%d]);'
++                                % (msk[h], fld, i, sh, wr, addr, h * 16 + i * esz,
++                                   src, fld, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpsllvq', 'vpsrlvq', 'vpsllvd', 'vpsrlvd'):
++            esz = 8 if m.endswith('q') else 4
++            fld = 'u64' if esz == 8 else 'u32'
++            bits = esz * 8
++            ln = 2 if esz == 8 else 4
++            k = self._yi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            b = self._src2(insn, ops[2], pre, '_b', True)
++            shr = 'r' in m[3:6]
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(ln):
++                    body.append(' %s.%s[%d] = (%s.%s[%d] >= %d) ? 0 : %s.%s[%d] %s %s.%s[%d];'
++                                % (dst, fld, i, b[h], fld, i, bits, a[h], fld, i,
++                                   '>>' if shr else '<<', b[h], fld, i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vpslldq', 'vpsrldq'):
++            k = self._yi(d)
++            sh = ops[2].imm & 0xFF
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                if sh >= 16:
++                    body.append(' memset(&%s, 0, 16);' % dst)
++                elif m == 'vpslldq':
++                    body.append(' memset(&%s, 0, 16); memcpy(&%s.u8[%d], %s.u8, %d);'
++                                % (dst, dst, sh, a[h], 16 - sh))
++                else:
++                    body.append(' memset(&%s, 0, 16); memcpy(&%s.u8, %s.u8 + %d, %d);'
++                                % (dst, dst, a[h], sh, 16 - sh))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m == 'vcvtdq2ps':
++            k = self._yi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(4):
++                    body.append(' %s.f32[%d] = (float)%s.i32[%d];' % (dst, i, a[h], i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        if m in ('vcvttps2dq', 'vcvtps2dq'):
++            k = self._yi(d)
++            pre = []
++            a = self._src2(insn, ops[1], pre, '_a', True)
++            round_ = '' if m == 'vcvttps2dq' else 'nearbyint'
++            body = []
++            for h, dst in enumerate(self._dst2(k, True)):
++                for i in range(4):
++                    body.append(' %s.i32[%d] = sse_cvtt_i32(%s((double)%s.f32[%d]));'
++                                % (dst, i, round_, a[h], i))
++            return ['{ ' + ' '.join(pre) + ''.join(body) + ' }']
++
++        mm = re.match(r'^vpmov([sz])x?([bwd])([wdq])$', m)
++        if mm:
++            esz = {'b': 1, 'w': 2, 'd': 4}[mm.group(2)]
++            dsz = {'w': 2, 'd': 4, 'q': 8}[mm.group(3)]
++            return self._vex_pmov(insn, mm.group(1) == 's', esz, dsz)
++
++        return [_todo(ea, '%s %s (AVX-256 not modelled)' % (m, insn.op_str))]
++
+     def sse(self, insn):
+         m = insn.mnemonic
+         ops = insn.operands
+@@ -686,6 +2026,185 @@ class Lifter:
+         s = ops[1] if len(ops) > 1 else None
+         ea = insn.address
+ 
++        # ---- x2ios: SSE4.1 / SSE4.2 / AES-NI ----------------------------
++        if m in ('aesdec', 'aesdeclast'):
++            k = self._xi(d)
++            fn = 'x2_aesdec' if m == 'aesdec' else 'x2_aesdeclast'
++            return ['{ XMM _a = c->xmm[%d], _b = %s; %s(&c->xmm[%d], &_a, &_b); }'
++                    % (k, self._xm(insn, s), fn, k)]
++
++        if m == 'aesimc':
++            k = self._xi(d)
++            return ['{ XMM _b = %s; x2_aesimc(&c->xmm[%d], &_b); }'
++                    % (self._xm(insn, s), k)]
++
++        if m == 'pclmulqdq':
++            k = self._xi(d)
++            return ['{ XMM _a = c->xmm[%d], _b = %s;'
++                    ' x2_pclmulqdq(&c->xmm[%d], &_a, &_b, %d); }'
++                    % (k, self._xm(insn, s), k, ops[2].imm & 0xFF)]
++
++        if m == 'ptest':
++            k = self._xi(d)
++            return ['{ XMM _a = c->xmm[%d], _b = %s;'
++                    ' c->zf = ((_a.u64[0] & _b.u64[0]) == 0 &&'
++                    ' (_a.u64[1] & _b.u64[1]) == 0);'
++                    ' c->cf = ((_a.u64[0] & ~_b.u64[0]) == 0 &&'
++                    ' (_a.u64[1] & ~_b.u64[1]) == 0);'
++                    ' c->of = c->sf = c->af = c->pf = 0; }'
++                    % (k, self._xm(insn, s))]
++
++        if m == 'pabsw':
++            k = self._xi(d)
++            out = ['{ XMM _a = c->xmm[%d];' % k]
++            for i in range(8):
++                out.append(' c->xmm[%d].i16[%d] = (int16_t)(_a.i16[%d] < 0'
++                           ' ? -_a.i16[%d] : _a.i16[%d]);' % (k, i, i, i, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m == 'pabsd':
++            k = self._xi(d)
++            out = ['{ XMM _a = c->xmm[%d];' % k]
++            for i in range(4):
++                out.append(' c->xmm[%d].i32[%d] = (_a.i32[%d] < 0'
++                           ' ? -_a.i32[%d] : _a.i32[%d]);' % (k, i, i, i, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in ('blendvps', 'blendvpd'):
++            fld = 'f32' if m == 'blendvps' else 'f64'
++            ln = 4 if fld == 'f32' else 2
++            mfld = 'u32' if fld == 'f32' else 'u64'
++            sh = 31 if fld == 'f32' else 63
++            k = self._xi(d)
++            out = ['{ XMM _b = %s, _m = %s;'
++                   % (self._xm(insn, s), self._xm(insn, ops[2]))]
++            for i in range(ln):
++                out.append(' c->xmm[%d].%s[%d] = (_m.%s[%d] >> %d)'
++                           ' ? _b.%s[%d] : c->xmm[%d].%s[%d];'
++                           % (k, fld, i, mfld, i, sh, fld, i, k, fld, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        # ---- x2ios: SSE4.1 / SSE4.2 / AES-NI ----------------------------
++        if m == 'mpsadbw':
++            k = self._xi(d)
++            return ['{ XMM _a = c->xmm[%d], _b = %s;'
++                    ' x2_mpsadbw(&c->xmm[%d], &_a, &_b, %d); }'
++                    % (k, self._xm(insn, s), k, ops[2].imm & 0xFF)]
++
++        if m in ('aesenc', 'aesenclast'):
++            k = self._xi(d)
++            fn = 'x2_aesenc' if m == 'aesenc' else 'x2_aesenclast'
++            return ['{ XMM _a = c->xmm[%d], _b = %s; %s(&c->xmm[%d], &_a, &_b); }'
++                    % (k, self._xm(insn, s), fn, k)]
++
++        if m == 'aeskeygenassist':
++            k = self._xi(d)
++            return ['{ XMM _b = %s; x2_aeskeygenassist(&c->xmm[%d], &_b, %d); }'
++                    % (self._xm(insn, s), k, ops[2].imm & 0xFF)]
++
++        if m in ('pcmpistri', 'pcmpestri'):
++            k = self._xi(d)
++            imm = ops[2].imm & 0xFF
++            if ((imm >> 4) & 3) >= 2:
++                return [_todo(ea, '%s %s (masked polarity)' % (m, insn.op_str))]
++            if m == 'pcmpistri':
++                call = 'x2_pcmpistri(c, &c->xmm[%d], &_b, %d)' % (k, imm)
++            else:
++                call = ('x2_pcmpestri(c, &c->xmm[%d], &_b, %d,'
++                        ' (int)(uint32_t)c->rax, (int)(uint32_t)c->rdx)'
++                        % (k, imm))
++            return ['{ XMM _b = %s; c->rcx = (uint64_t)(uint32_t)%s; }'
++                    % (self._xm(insn, s), call)]
++
++        if m in ('pinsrb', 'pinsrd', 'pinsrq'):
++            fld = {'pinsrb': 'u8', 'pinsrd': 'u32', 'pinsrq': 'u64'}[m]
++            k = self._xi(d)
++            return ['{ XMM _d = c->xmm[%d]; _d.%s[%d] = %s; c->xmm[%d] = _d; }'
++                    % (k, fld, ops[2].imm & 0xF if m == 'pinsrb' else
++                       (ops[2].imm & 3 if m == 'pinsrd' else ops[2].imm & 1),
++                       self.src(insn, s), k)]
++
++        if m in ('pextrb', 'pextrd', 'pextrq'):
++            fld = {'pextrb': 'u8', 'pextrd': 'u32', 'pextrq': 'u64'}[m]
++            k = self._xi(s)
++            idx = (ops[2].imm & 0xF if m == 'pextrb' else
++                   (ops[2].imm & 3 if m == 'pextrd' else ops[2].imm & 1))
++            return [self.dst_write(insn, d, 'c->xmm[%d].%s[%d]' % (k, fld, idx))]
++
++        if m == 'pmulld':
++            k = self._xi(d)
++            out = ['{ XMM _a = c->xmm[%d], _b = %s;' % (k, self._xm(insn, s))]
++            for i in range(4):
++                out.append(' c->xmm[%d].u32[%d] = _a.u32[%d] * _b.u32[%d];'
++                           % (k, i, i, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        mm = re.match(r'^pmov([sz])x?([bwd])([wdq])$', m)
++        if mm:
++            esz = {'b': 1, 'w': 2, 'd': 4}[mm.group(2)]
++            dsz = {'b': 1, 'w': 2, 'd': 4, 'q': 8}[mm.group(3)]
++            return self._vex_pmov(insn, mm.group(1) == 's', esz, dsz)
++
++        if m in ('roundss', 'roundsd'):
++            k = self._xi(d)
++            imm = ops[2].imm & 0xFF
++            src = self._xm(insn, s)
++            mode = ('(unsigned)((c->mxcsr >> 13) & 3)' if imm & 8
++                    else str(imm & 3))
++            if m == 'roundss':
++                return ['{ XMM _s = %s; c->xmm[%d] = _s;'
++                        ' c->xmm[%d].f32[0] = (float)x2_round((double)_s.f32[0], %s); }'
++                        % (src, k, k, mode)]
++            return ['{ XMM _s = %s; c->xmm[%d] = _s;'
++                    ' c->xmm[%d].f64[0] = x2_round(_s.f64[0], %s); }'
++                    % (src, k, k, mode)]
++
++        if m == 'pmaddubsw':
++            k = self._xi(d)
++            out = ['{ XMM _a = c->xmm[%d], _b = %s; int32_t _t;' % (k, self._xm(insn, s))]
++            for i in range(8):
++                out.append(' _t = (int32_t)_a.i8[%d] * (int32_t)_b.u8[%d]'
++                           ' + (int32_t)_a.i8[%d] * (int32_t)_b.u8[%d];'
++                           ' c->xmm[%d].i16[%d] = (int16_t)(_t < -32768 ? -32768'
++                           ' : _t > 32767 ? 32767 : _t);'
++                           % (2 * i, 2 * i, 2 * i + 1, 2 * i + 1, k, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in ('ldmxcsr',):
++            return ['c->mxcsr = rd32(%s);' % self.addr_expr(insn, d)]
++        if m in ('stmxcsr',):
++            return ['wr32(%s, c->mxcsr);' % self.addr_expr(insn, d)]
++
++        if m in PSHIFT and len(ops) == 2 and self._is_xmm(ops[1]):
++            fld, n, kind = PSHIFT[m]
++            bits = int(fld[1:])
++            ict = 'int%d_t' % bits
++            k = self._xi(d)
++            out = ['{ XMM _a = c->xmm[%d], _c = %s; uint64_t _n = _c.u64[0];'
++                   % (k, self._xm(insn, s))]
++            for i in range(n):
++                if kind == 'a':
++                    out.append(' c->xmm[%d].%s[%d] = (%s)(_n < %d ?'
++                               ' ((%s)_a.%s[%d] >> _n) : ((%s)_a.%s[%d] >> %d));'
++                               % (k, fld, i, ict, bits, ict, fld, i, ict, fld, i,
++                                  bits - 1))
++                elif kind == 'l':
++                    out.append(' c->xmm[%d].%s[%d] = (_n < %d) ?'
++                               ' (%s)(_a.%s[%d] << _n) : 0;'
++                               % (k, fld, i, bits, ict.replace('int', 'uint'),
++                                  fld, i))
++                else:
++                    out.append(' c->xmm[%d].%s[%d] = (_n < %d) ?'
++                               ' (_a.%s[%d] >> _n) : 0;'
++                               % (k, fld, i, bits, 'u' + fld[1:], i))
++            out.append(' }')
++            return [''.join(out)]
++
+         # ---- packed integer ----
+         if m in PLANE:
+             fld, n, op = PLANE[m]
+@@ -918,6 +2437,27 @@ class Lifter:
+             out.append(' }')
+             return [''.join(out)]
+ 
++        if m == 'psadbw':
++            # x2ios: 16 bytes as two halves, each summed as |a-b| per byte
++            k = self._xi(d)
++            out = ['{ XMM _d = c->xmm[%d], _s = %s; uint64_t _t0 = 0, _t1 = 0; int _i;'
++                   % (k, self._xm(insn, s))]
++            out.append(' for (_i = 0; _i < 8; _i++) _t0 += (uint64_t)'
++                       '(_d.u8[_i] > _s.u8[_i] ? _d.u8[_i] - _s.u8[_i] : _s.u8[_i] - _d.u8[_i]);')
++            out.append(' for (_i = 8; _i < 16; _i++) _t1 += (uint64_t)'
++                       '(_d.u8[_i] > _s.u8[_i] ? _d.u8[_i] - _s.u8[_i] : _s.u8[_i] - _d.u8[_i]);')
++            out.append(' c->xmm[%d].u64[0] = _t0; c->xmm[%d].u64[1] = _t1; }' % (k, k))
++            return [''.join(out)]
++
++        if m == 'palignr':
++            # x2ios: (DEST:SRC) >> imm bytes, low 128 bits kept
++            k = self._xi(d)
++            imm = ops[2].imm & 0xFF
++            return ['{ XMM _d = c->xmm[%d], _s = %s; uint8_t _t[32];'
++                    ' memcpy(_t, _s.u8, 16); memcpy(_t + 16, _d.u8, 16);'
++                    ' memcpy(c->xmm[%d].u8, _t + %d, 16); }'
++                    % (k, self._xm(insn, s), k, imm)]
++
+         # ---- scalar moves ----
+         if m in ('movss', 'movsd'):
+             wide = m == 'movsd'
+@@ -1250,6 +2790,61 @@ class Lifter:
+         if m[0] == 'f' and m not in ('fs',):
+             return [_todo(ea, '%s %s (x87 not modelled)' % (m, insn.op_str))]
+ 
++        if m == 'tzcnt':
++            # x2ios: BMI1 count-trailing-zeros; CF=1 and result=width when the
++            # source is zero (same flags/result as rep bsf on every CPU that
++            # implements it, and the defined result Intel specifies here).
++            d, s = ops
++            src = self.src(insn, s)
++            out = ('{ uint64_t _v = (uint64_t)(%s); uint32_t _n = 0;' % src)
++            out += (' if (!_v) { _n = %d; c->cf = 1; } else { c->cf = 0;' % (64 if d.size == 8 else 32))
++            out += ' while (!(_v & 1)) { _v >>= 1; _n++; } } c->zf = _n == 0;'
++            return [out + ' ' + self.dst_write(insn, d, '_n') + ' }']
++
++        if m == 'xgetbv':
++            # no XSAVE state is exposed; XCR0 bit 0 (x87) is the only one set
++            return ['c->rax = 1; c->rdx = 0;']
++
++        if m == 'sfence':
++            # x86 store ordering is already what the TSO memory model emits
++            return ['/* sfence: covered by the TSO memory model */']
++
++        if m == 'cmpxchg16b':
++            # 16-byte compare-exchange: ZF=1 on store, else RDX:RAX get the
++            # observed value.  The host helper serializes (see cpu64.h).
++            return ['{ uint64_t _lo = c->rax, _hi = c->rdx;'
++                    ' int _ok = x2_cmpxchg16b(%s, &_lo, &_hi, c->rbx, c->rcx);'
++                    ' c->zf = _ok ? 1 : 0;'
++                    ' if (!_ok) { c->rax = _lo; c->rdx = _hi; } }'
++                    % self.addr_expr(insn, ops[0])]
++
++        if m in ('shlx', 'shrx', 'sarx'):
++            # BMI2: shift by the low six bits of the third operand, no flags.
++            d2, s2 = ops[0], ops[1]
++            cnt = self.src(insn, ops[2])
++            if m == 'sarx':
++                val = '(uint64_t)((int64_t)%s >> (%s & 63))' % (
++                    self.src_ext(insn, s2, s2.size), cnt)
++            else:
++                val = '(%s %s (%s & 63))' % (
++                    self.src_ext(insn, s2, s2.size),
++                    '<<' if m == 'shlx' else '>>', cnt)
++            return [self.dst_write(insn, d2, val)]
++
++        if m == 'lzcnt':
++            dest, src = ops[0], ops[1]
++            bits = dest.size * 8
++            return ['{ uint64_t _v = %s & 0x%Xull; int _n = 0;'
++                    ' while (_n < %d && !((_v >> (%d - _n)) & 1)) _n++;'
++                    ' c->cf = (_v == 0); c->zf = (_v == 0);'
++                    ' c->of = c->sf = c->af = c->pf = 0; %s }'
++                    % (self.src(insn, src), (1 << bits) - 1, bits, bits - 1,
++                       self.dst_write(insn, dest, '_n' if dest.size == 8
++                                      else '(uint32_t)_n'))]
++
++        if self.is_mmx(insn):
++            return self.mmx(insn)
++
+         if self.is_vex(insn):
+             return self.vex(insn)
+ 

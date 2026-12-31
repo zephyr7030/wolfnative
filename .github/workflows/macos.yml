@@ -1,0 +1,96 @@
+# 在 GitHub 的 macOS 机器上生成 Mac 版（Apple 芯片），并用自写的测试程序走一遍完整构建。
+# 产物 ios-runtime 可下载到 runtime/ios，供 Windows 版打包使用。
+name: macos
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  vkd3d:          # flex、bison、widl 的生成文件在 Linux 上产生
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: packaging }
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: vkd3d-src.tar
+          key: vkd3d-src-${{ hashFiles('packaging/build_vkd3d.py', '.github/workflows/macos.yml') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy autoconf automake libtool pkg-config flex bison wine64-tools libvulkan-dev
+          git clone -q --depth 1 -b vulkan-sdk-1.4.357.0 https://github.com/KhronosGroup/SPIRV-Headers spirv
+          test "$(git -C spirv rev-parse HEAD)" = 29981f65241605e08b0ede4cfeb999fe3b723c6a
+          git clone -q https://gitlab.winehq.org/wine/vkd3d.git vkd3d
+          cd vkd3d
+          git checkout -q "$(sed -n 's/^COMMIT = "\(.*\)"/\1/p' ../packaging/build_vkd3d.py)"
+          ./autogen.sh >/dev/null
+          ./configure --disable-doxygen-doc CPPFLAGS="-I$PWD/../spirv/include" >/dev/null
+          make -j4 >/dev/null
+          cd ..
+          tar -cf vkd3d-src.tar --exclude='*.o' --exclude='*.lo' --exclude='*.la' --exclude=.libs --exclude=.git --exclude=tests vkd3d spirv/include
+      - uses: actions/upload-artifact@v4
+        with: { name: vkd3d-src, path: vkd3d-src.tar, retention-days: 1 }
+
+  build:
+    needs: vkd3d
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            runtime/python
+            runtime/llvm
+            runtime/bin
+            runtime/llvm-objdump
+          key: mac-runtime-${{ hashFiles('packaging/mac_runtime.py', 'packaging/build_vkd3d.py', 'toolchain/tools/x2_msl.cpp') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target
+          key: mac-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - uses: actions/download-artifact@v4
+        with: { name: vkd3d-src }
+      - name: 准备组件
+        run: |
+          mkdir -p "$RUNNER_TEMP/src" && tar -xf vkd3d-src.tar -C "$RUNNER_TEMP/src" && rm vkd3d-src.tar
+          python packaging/mac_runtime.py "$RUNNER_TEMP/src/vkd3d" "$RUNNER_TEMP/src/spirv/include"
+      - uses: actions/upload-artifact@v4
+        with: { name: ios-runtime, path: runtime/ios }
+      - name: 打包
+        run: |
+          npm ci --no-fund --no-audit
+          python packaging/build.py mac
+      - uses: actions/upload-artifact@v4
+        with: { name: WolfNative-mac, path: dist-release/*.dmg }
+      - name: 单元测试
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: 从成品启动并走一遍完整构建
+        run: |
+          brew install -q mingw-w64
+          hdiutil attach -quiet -mountpoint "$RUNNER_TEMP/dmg" dist-release/*.dmg
+          cp -R "$RUNNER_TEMP/dmg/WolfNative.app" /Applications/
+          codesign --verify --deep --strict /Applications/WolfNative.app
+          open /Applications/WolfNative.app
+          DATA="$HOME/Library/Application Support/WolfNative-data"
+          for i in $(seq 60); do [ -f "$DATA/payload.id" ] && break; sleep 1; done
+          sleep 5; screencapture -x window.png || true
+          pgrep -x wolfnative || pgrep -x WolfNative
+          mkdir -p "$DATA/toolchain/tests" && cp -R toolchain/tests/oneclick "$DATA/toolchain/tests/"
+          "$DATA/runtime/python/bin/python3" -B "$DATA/toolchain/tests/oneclick/run.py" x86_64-w64-mingw32-gcc --runtime "$DATA/runtime"
+          cp "$DATA"/toolchain/build/one-click/*.ipa .
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check
+          path: |
+            window.png
+            *.ipa

@@ -1,0 +1,28 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-release/
+src-tauri/target/
+
+# Local IDE / OS files
+.vscode/
+.idea/
+*.log
+Thumbs.db
+.DS_Store
+
+# Never commit game files, generated outputs, downloaded runtimes, or signing credentials
+/rom/
+/build/
+/runtime/
+/toolchain/rom/
+/toolchain/build/*
+!/toolchain/build/upstream/
+*.ipa
+*.exe
+*.dll
+*.pdb
+*.p12
+*.mobileprovision
+*.key
+*.pem

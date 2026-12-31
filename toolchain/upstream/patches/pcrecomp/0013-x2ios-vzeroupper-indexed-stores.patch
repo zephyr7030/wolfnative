@@ -1,0 +1,26 @@
+diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
+index bc1b35d..c912c38 100644
+--- a/tools/lift/lift64_cpu.py
++++ b/tools/lift/lift64_cpu.py
+@@ -1025,12 +1025,15 @@ class Lifter:
+         d = ops[0] if ops else None
+         if m in ('vzeroupper', 'vzeroall'):
+             # vzeroupper zeroes bits 255:128 of every ymm; vzeroall also
+-            # clears the low halves.  Neither faults, so doing it exactly
+-            # costs one memset.
+-            if m == 'vzeroupper':
+-                return ['memset(c->xmm_hi, 0, sizeof c->xmm_hi);']
+-            return ['memset(c->xmm, 0, sizeof c->xmm);'
+-                    ' memset(c->xmm_hi, 0, sizeof c->xmm_hi);']
++            # clears the low halves.  Indexed stores (not memset on the array
++            # name) so the localize pass sees them as register writes.
++            out = ['{ int _i;']
++            if m == 'vzeroall':
++                out.append(' for (_i = 0; _i < 16; _i++)'
++                           ' c->xmm[_i].u64[0] = c->xmm[_i].u64[1] = 0;')
++            out.append(' for (_i = 0; _i < 16; _i++)'
++                       ' c->xmm_hi[_i].u64[0] = c->xmm_hi[_i].u64[1] = 0; }')
++            return [''.join(out)]
+         if self._is_256(insn):
+             return self._vex256(insn)
+         if m in VEX_CMP:

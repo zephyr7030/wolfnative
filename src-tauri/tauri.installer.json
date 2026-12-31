@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../build/stage/toolchain": "toolchain",
+      "../build/stage/runtime": "runtime"
+    }
+  }
+}

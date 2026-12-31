@@ -1,0 +1,32 @@
+diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
+index c912c38..a2f1099 100644
+--- a/tools/lift/lift64_cpu.py
++++ b/tools/lift/lift64_cpu.py
+@@ -2081,8 +2081,11 @@ class Lifter:
+             mfld = 'u32' if fld == 'f32' else 'u64'
+             sh = 31 if fld == 'f32' else 63
+             k = self._xi(d)
++            # x2ios: the legacy form has two operands and takes the mask from
++            # XMM0 implicitly; capstone reports only dest and source.
++            mask = self._xm(insn, ops[2]) if len(ops) > 2 else 'c->xmm[0]'
+             out = ['{ XMM _b = %s, _m = %s;'
+-                   % (self._xm(insn, s), self._xm(insn, ops[2]))]
++                   % (self._xm(insn, s), mask)]
+             for i in range(ln):
+                 out.append(' c->xmm[%d].%s[%d] = (_m.%s[%d] >> %d)'
+                            ' ? _b.%s[%d] : c->xmm[%d].%s[%d];'
+@@ -2808,9 +2811,11 @@ class Lifter:
+             # no XSAVE state is exposed; XCR0 bit 0 (x87) is the only one set
+             return ['c->rax = 1; c->rdx = 0;']
+ 
+-        if m == 'sfence':
+-            # x86 store ordering is already what the TSO memory model emits
+-            return ['/* sfence: covered by the TSO memory model */']
++        if m in ('lfence', 'sfence', 'mfence'):
++            # x86 load/store ordering is already what the TSO memory model
++            # emits. On an AArch64 host these must become acquire/release
++            # fences (see docs/reference/cpu.md, memory model).
++            return ['/* %s: covered by the TSO memory model */' % m]
+ 
+         if m == 'cmpxchg16b':
+             # 16-byte compare-exchange: ZF=1 on store, else RDX:RAX get the

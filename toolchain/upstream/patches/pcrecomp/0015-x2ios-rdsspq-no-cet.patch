@@ -1,0 +1,17 @@
+diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
+index a2f1099..ac7387e 100644
+--- a/tools/lift/lift64_cpu.py
++++ b/tools/lift/lift64_cpu.py
+@@ -2807,6 +2807,12 @@ class Lifter:
+             out += ' while (!(_v & 1)) { _v >>= 1; _n++; } } c->zf = _n == 0;'
+             return [out + ' ' + self.dst_write(insn, d, '_n') + ' }']
+ 
++        if m in ('rdsspq', 'rdsspd'):
++            # CET shadow stacks are not modelled. RDSSPD/Q reads 0 when
++            # CR4.CET is clear, which is what the host pretends to be; the
++            # CRT's longjmp then takes its legacy path instead of the CET one.
++            return [self.dst_write(insn, ops[0], '0ull')]
++
+         if m == 'xgetbv':
+             # no XSAVE state is exposed; XCR0 bit 0 (x87) is the only one set
+             return ['c->rax = 1; c->rdx = 0;']

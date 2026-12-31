@@ -1,0 +1,3 @@
+権利侵害にあたる場合は Issue をお送りください。削除いたします。
+https://github.com/zephyr7030/wolfnative/issues
+本プロジェクトは、ある種の深い x86→ARM 変換の技術披露のみを目的としています。

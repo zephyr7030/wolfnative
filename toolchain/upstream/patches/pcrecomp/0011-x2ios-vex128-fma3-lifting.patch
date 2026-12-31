@@ -1,0 +1,194 @@
+diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
+index e2008db..c8a7c39 100644
+--- a/tools/lift/lift64_cpu.py
++++ b/tools/lift/lift64_cpu.py
+@@ -284,6 +284,65 @@ PINTEGER_MISC = frozenset({
+     'addsubps', 'addsubpd', 'movsldup', 'movshdup', 'pmaddubsw',
+ })
+ 
++# ---- AVX (VEX-128) -----------------------------------------------------
++#
++# x2ios: IL2CPP code built with AVX uses the VEX encoding for the same SSE
++# operations, plus FMA3. The 256-bit forms (ymm) are still a TODO: the CPU
++# struct has no upper halves yet. A VEX-128 arithmetic result zeroes the
++# upper half of the destination; the scalar helpers below do the same.
++VEX_MOVE = {
++    'vmovaps': 'movaps', 'vmovapd': 'movapd', 'vmovups': 'movups', 'vmovupd': 'movupd',
++    'vmovdqa': 'movdqa', 'vmovdqu': 'movdqu', 'vmovntdq': 'movntdq', 'vmovntps': 'movntps',
++    'vmovsd': 'movsd', 'vmovss': 'movss', 'vmovd': 'movd', 'vmovq': 'movq',
++}
++
++VEX_SCALAR = {
++    'vaddsd': ('f64', '+'), 'vaddss': ('f32', '+'),
++    'vsubsd': ('f64', '-'), 'vsubss': ('f32', '-'),
++    'vmulsd': ('f64', '*'), 'vmulss': ('f32', '*'),
++    'vdivsd': ('f64', '/'), 'vdivss': ('f32', '/'),
++    'vminsd': ('f64', 'min'), 'vminss': ('f32', 'min'),
++    'vmaxsd': ('f64', 'max'), 'vmaxss': ('f32', 'max'),
++}
++
++VEX_PACKED = {
++    'vaddps': ('f32', 4, '+'), 'vaddpd': ('f64', 2, '+'),
++    'vsubps': ('f32', 4, '-'), 'vsubpd': ('f64', 2, '-'),
++    'vmulps': ('f32', 4, '*'), 'vmulpd': ('f64', 2, '*'),
++    'vdivps': ('f32', 4, '/'), 'vdivpd': ('f64', 2, '/'),
++    'vminps': ('f32', 4, 'min'), 'vminpd': ('f64', 2, 'min'),
++    'vmaxps': ('f32', 4, 'max'), 'vmaxpd': ('f64', 2, 'max'),
++}
++
++# three-operand bitwise: value is the C operator, 'n' is and-not
++VEX_BITS = {
++    'vandps': '+', 'vandpd': '+', 'vpand': '+', 'vpandd': '+', 'vpandq': '+',
++    'vandnps': 'n', 'vandnpd': 'n', 'vpandn': 'n',
++    'vorps': '|', 'vorpd': '|', 'vpor': '|', 'vpord': '|', 'vporq': '|',
++    'vxorps': '^', 'vxorpd': '^', 'vpxor': '^', 'vpxord': '^', 'vpxorq': '^',
++}
++
++VEX_CMP = {'vcomisd': 'comisd', 'vucomisd': 'ucomisd',
++           'vcomiss': 'comiss', 'vucomiss': 'ucomiss'}
++
++VEX_FMA_RE = re.compile(r'^(vf(n?)m(add|sub))(132|213|231)(ss|sd|ps|pd)$')
++
++VEX_MNEMONICS = (frozenset(VEX_MOVE) | frozenset(VEX_SCALAR)
++                 | frozenset(VEX_PACKED) | frozenset(VEX_BITS) | frozenset(VEX_CMP))
++
++
++class VexInsn:
++    """A VEX instruction rewritten as its SSE equivalent for Lifter.sse()."""
++    __slots__ = ('mnemonic', 'operands', 'op_str', 'address', 'size')
++
++    def __init__(self, insn, mnemonic, operands=None):
++        self.mnemonic = mnemonic
++        self.operands = list(insn.operands) if operands is None else list(operands)
++        self.op_str = insn.op_str
++        self.address = insn.address
++        self.size = insn.size
++
++
+ SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
+                    | frozenset(PUNPCK) | frozenset(PACK) | frozenset(PSHIFT)
+                    | frozenset(PLANE) | frozenset(PSAT) | frozenset(PCMP)
+@@ -513,6 +572,113 @@ class Lifter:
+             return 'c->xmm[%d]' % self._xi(op)
+         return 'rdxm(%s)' % self.addr_expr(insn, op)
+ 
++    # ---- AVX (VEX) --------------------------------------------------------
++    def is_vex(self, insn):
++        m = insn.mnemonic
++        return (m in VEX_MNEMONICS or m in ('vzeroupper', 'vzeroall')
++                or VEX_FMA_RE.match(m) is not None)
++
++    def _vex_elem(self, insn, op, fld):
++        if self._is_xmm(op):
++            return 'c->xmm[%d].%s[0]' % (self._xi(op), fld)
++        return '%s(%s)' % ('rdsd' if fld == 'f64' else 'rdss', self.addr_expr(insn, op))
++
++    def _vex_move(self, insn, m):
++        ops = insn.operands
++        if m in ('movsd', 'movss') and len(ops) == 3:
++            # VEX.NDS merge form: low lane from ops[2], everything else from ops[1]
++            d, a, b = ops
++            k = self._xi(d)
++            fld = 'u64' if m == 'movsd' else 'u32'
++            return ['{ XMM _a = %s, _b = %s; c->xmm[%d] = _a; c->xmm[%d].%s[0] = _b.%s[0]; }'
++                    % (self._xm(insn, a), self._xm(insn, b), k, k, fld, fld)]
++        out = self.sse(VexInsn(insn, m))
++        if m in ('movsd', 'movss') and len(ops) == 2 and self._is_xmm(ops[1]):
++            # VEX reg-reg copy zeroes the upper half, unlike SSE's merge
++            out.append('c->xmm[%d].u64[1] = 0;' % self._xi(ops[0]))
++        return out
++
++    def vex(self, insn):
++        m, ops, ea = insn.mnemonic, insn.operands, insn.address
++        if m in ('vzeroupper', 'vzeroall'):
++            return ['/* %s: upper halves are not modelled */' % m]
++        if any(o.type == X86_OP_REG and o.size == 32 for o in ops):
++            return [_todo(ea, '%s %s (256-bit AVX not modelled)' % (m, insn.op_str))]
++        if m in VEX_CMP:
++            return self.sse(VexInsn(insn, VEX_CMP[m]))
++        if m in VEX_MOVE:
++            return self._vex_move(insn, VEX_MOVE[m])
++
++        if m in VEX_SCALAR:
++            fld, op = VEX_SCALAR[m]
++            d, a, b = ops
++            k = self._xi(d)
++            v = self._vex_elem(insn, b, fld)
++            if op in ('min', 'max'):
++                test = '<' if op == 'min' else '>'
++                val = '(_a.%s[0] %s %s ? _a.%s[0] : %s)' % (fld, test, v, fld, v)
++            else:
++                val = '_a.%s[0] %s %s' % (fld, op, v)
++            return ['{ XMM _a = %s; c->xmm[%d].%s[0] = %s; c->xmm[%d].u64[1] = 0; }'
++                    % (self._xm(insn, a), k, fld, val, k)]
++
++        if m in VEX_PACKED:
++            fld, n, op = VEX_PACKED[m]
++            d, a, b = ops
++            k = self._xi(d)
++            out = ['{ XMM _a = %s, _b = %s;' % (self._xm(insn, a), self._xm(insn, b))]
++            for i in range(n):
++                if op in ('min', 'max'):
++                    t = '<' if op == 'min' else '>'
++                    out.append(' c->xmm[%d].%s[%d] = _a.%s[%d] %s _b.%s[%d] ? _a.%s[%d] : _b.%s[%d];'
++                               % (k, fld, i, fld, i, t, fld, i, fld, i, fld, i))
++                else:
++                    out.append(' c->xmm[%d].%s[%d] = _a.%s[%d] %s _b.%s[%d];'
++                               % (k, fld, i, fld, i, op, fld, i))
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in VEX_BITS:
++            kind = VEX_BITS[m]
++            d, a, b = ops
++            k = self._xi(d)
++            if kind == 'n':
++                lanes = ('c->xmm[%d].u64[0] = ~_a.u64[0] & _b.u64[0];'
++                         ' c->xmm[%d].u64[1] = ~_a.u64[1] & _b.u64[1];' % (k, k))
++            else:
++                lanes = ('c->xmm[%d].u64[0] = _a.u64[0] %s _b.u64[0];'
++                         ' c->xmm[%d].u64[1] = _a.u64[1] %s _b.u64[1];'
++                         % (k, kind, k, kind))
++            return ['{ XMM _a = %s, _b = %s; %s }'
++                    % (self._xm(insn, a), self._xm(insn, b), lanes)]
++
++        f = VEX_FMA_RE.match(m)
++        if f is None:
++            return [_todo(ea, '%s %s' % (m, insn.op_str))]
++        return [self._vex_fma(insn, f)]
++
++    def _vex_fma(self, insn, f):
++        negate, sub, order, suf = f.group(2) == 'n', f.group(3) == 'sub', f.group(4), f.group(5)
++        d, s2, s3 = insn.operands
++        k = self._xi(d)
++        fld = 'f64' if suf in ('sd', 'pd') else 'f32'
++        # FMA3 operand orders: 132 = d*s3 + s2, 213 = s2*d + s3, 231 = s2*s3 + d
++        a_op, b_op, c_op = {'132': (d, s3, s2), '213': (s2, d, s3), '231': (s2, s3, d)}[order]
++        # load all three sources before any store; d may be one of them
++        pre = '{ XMM _a = %s, _b = %s, _c = %s;' % (
++            self._xm(insn, a_op), self._xm(insn, b_op), self._xm(insn, c_op))
++        fn = 'fma' if fld == 'f64' else 'fmaf'
++        ca = '-_a' if negate else '_a'
++        cc = '-_c' if sub else '_c'
++        if suf in ('sd', 'ss'):
++            return (pre + ' c->xmm[%d].%s[0] = %s(%s.%s[0], _b.%s[0], %s.%s[0]);'
++                    ' c->xmm[%d].u64[1] = 0; }'
++                    % (k, fld, fn, ca, fld, fld, cc, fld, k))
++        n = 2 if suf == 'pd' else 4
++        body = ''.join(' c->xmm[%d].%s[%d] = %s(%s.%s[%d], _b.%s[%d], %s.%s[%d]);'
++                       % (k, fld, i, fn, ca, fld, i, fld, i, cc, fld, i) for i in range(n))
++        return pre + body + ' }'
++
+     def sse(self, insn):
+         m = insn.mnemonic
+         ops = insn.operands
+@@ -1084,6 +1250,9 @@ class Lifter:
+         if m[0] == 'f' and m not in ('fs',):
+             return [_todo(ea, '%s %s (x87 not modelled)' % (m, insn.op_str))]
+ 
++        if self.is_vex(insn):
++            return self.vex(insn)
++
+         if self.is_sse(insn):
+             return self.sse(insn)
+ 
